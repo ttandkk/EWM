@@ -4,7 +4,8 @@ This deployment covers separate simulation and LeRobot writer environments.
 Optional EWM/OpenWAM and FastWAM policy profiles remain available in the installer,
 but fresh model environments are outside the current scope.
 `ewm setup` writes only a new managed prefix; it refuses a nonempty
-unmanaged directory and never repairs or resets an existing third-party worktree.
+unmanaged directory. It never resets an existing third-party worktree; explicit
+recovery preserves an incomplete source directory before cloning a replacement.
 The canonical release lock is
 [`simulation.lock.json`](../benchmark/src/piper_bench/resources/deployment/simulation.lock.json).
 It includes exact package versions, Python minors, Git commits, the FastWAM patch
@@ -13,7 +14,7 @@ locks ship inside the benchmark wheel.
 
 ## Native installation
 
-Use Linux x86_64 and Python 3.12 for simulation/writer. Install Git, a C/C++
+Use Linux x86_64 and Python 3.12 for simulation/writer. Install Git, Git LFS, a C/C++
 compiler, FFmpeg, OpenGL/EGL/Vulkan libraries,
 and a supported NVIDIA driver. Rendering requires an NVIDIA GPU even though the
 task's physics device is CPU. Check NVIDIA's current
@@ -23,7 +24,16 @@ Isaac Lab commit **ffff603eafc6b74264a5261cc0183d6a65390d78**; do not silently u
 the newest version shown in the rolling documentation.
 
 From a source checkout, the bootstrap commands need only the Python standard
-library. Review NVIDIA's license terms before providing `--accept-eula`.
+library, including `./ewm evaluate --help` and `./ewm validate --help` before
+NumPy or Pillow is installed. Review NVIDIA's license terms before providing
+`--accept-eula`.
+
+Setup checks `git --version` and `git lfs version` before creating the prefix,
+installing packages, or downloading sources. Both executables must be on `PATH`.
+`GIT_LFS_SKIP_SMUDGE=1` skips LFS object downloads but still needs Git LFS when a
+required LFS filter is configured. `--dry-run` lists these prerequisites without
+requiring the tools or changing the installation prefix. Compiler, FFmpeg, driver
+and system-library requirements still need separate verification.
 
 ```bash
 export PIPER_HOME="$HOME/.local/share/piper-bench"
@@ -42,8 +52,28 @@ selects the interpreter used to create a new virtualenv. Each profile writes its
 own environment below `$PIPER_HOME/envs`, fixed sources below `sources`, and an
 installation report. First-party build inputs are copied into content-hashed
 directories below `first-party`; pip never builds inside the original checkout.
-Resuming an existing managed install checks source revisions
+Resuming an existing managed install checks source origins and revisions
 and refuses unfamiliar tracked changes. No command merges the environments.
+
+The installer records clone/checkout progress under `.source-state`. An untouched
+`--no-checkout` clone can resume even when the upstream default branch differs
+from the locked commit. If clone or checkout fails with partial files, setup stops
+before reinstalling dependencies and prints a recovery option. For example:
+
+```bash
+./ewm setup --profile writer --prefix "$PIPER_HOME" --python python3.12 --recover-source writer_lerobot
+```
+
+Keep the original profile, prefix, Python and license options; add
+`--recover-source NAME` for each incomplete source named in the error. Recovery
+moves its entire directory (including `.git` and any added user files) to
+`source-recovery/NAME-<id>/source`, records the original path and source provenance
+in `recovery.json`, then clones and checks out the pinned revision. The backup is
+retained for inspection. Older failed checkouts with the expected origin and no
+Git index can also use this explicit recovery option. Completed worktrees with
+unrecognized tracked edits, a different origin or a different revision remain
+protected even when recovery is requested. Source and recovery paths may not
+escape the installation prefix through symlinks.
 
 ```bash
 ./ewm setup --profile writer --prefix "$PIPER_HOME" --python python3.12

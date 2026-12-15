@@ -136,6 +136,7 @@ def test_patch_resume_checks_new_files_and_rejects_extra_edits(tmp_path):
 @pytest.mark.parametrize("resume", [False, True])
 def test_setup_populates_clone_even_when_remote_head_matches_lock(tmp_path, monkeypatch, resume):
     from piper_bench.deployment import setup
+    monkeypatch.setattr(setup, "check_source_tools", lambda: None)
     origin, prefix = tmp_path / "origin", tmp_path / "install"
     origin.mkdir()
     subprocess.run(["git", "init", "-q", str(origin)], check=True)

@@ -12,6 +12,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import uuid
 
 from .config import home, load_lock, resource, sha256, write_json
 from .checks import classify_pip_check
@@ -76,6 +77,107 @@ def unpopulated_clone(directory):
     directory = Path(directory)
     return ((directory / ".git").is_dir() and not (directory / ".git/index").exists()
             and {path.name for path in directory.iterdir()} == {".git"})
+
+
+def check_source_tools():
+    """Fail before downloads or prefix creation when source tools cannot run."""
+    for executable, command in (("git", ["git", "--version"]),
+                                ("git-lfs", ["git", "lfs", "version"])):
+        if not shutil.which(executable):
+            raise ValueError(f"Missing required tool: {executable}. Install Git and Git LFS and add both to PATH before setup.")
+        try:
+            result = subprocess.run(command, text=True, capture_output=True, timeout=15, check=True)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ValueError(f"Required tool {executable} could not run; check {' '.join(command)} before setup: {exc}") from exc
+        if not result.stdout.strip():
+            raise ValueError(f"Required tool {executable} returned no version; check PATH before setup")
+
+
+def source_state_path(prefix, source):
+    name = source["name"]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
+        raise ValueError(f"Unsafe source name: {name}")
+    path = prefix / ".source-state" / (name + ".json")
+    if path.is_symlink() or path.parent.is_symlink() or not path.resolve().is_relative_to(prefix.resolve()):
+        raise ValueError(f"Source state escapes installation prefix: {path}")
+    return path
+
+
+def record_source_state(prefix, source, phase, *, failed=False):
+    write_json(source_state_path(prefix, source), {
+        "schema_version": 1, "name": source["name"], "url": source["url"],
+        "commit": source["commit"], "phase": phase, "failed": failed})
+
+
+def recovery_hint(source):
+    return (f"Rerun the same setup command with --recover-source {source['name']} "
+            "to preserve the entire incomplete source in source-recovery/ and clone it again.")
+
+
+def inspect_source(prefix, source):
+    """Return a resume state without touching the worktree or resetting user data."""
+    state_path = source_state_path(prefix, source)
+    state = json.loads(state_path.read_text()) if state_path.exists() else None
+    if state is not None and (state.get("schema_version") != 1 or
+            any(state.get(key) != source[key] for key in ("name", "url", "commit")) or
+            state.get("phase") not in ("cloning", "checkout", "ready")):
+        raise ValueError(f"Source state provenance differs: {state_path}")
+    target = prefix / "sources" / source["name"]
+    if target.is_symlink() or target.parent.is_symlink() or not target.resolve().is_relative_to(prefix.resolve()):
+        raise ValueError(f"Source path escapes installation prefix: {target}")
+    if not target.exists():
+        return "absent"
+    if not target.is_dir():
+        raise ValueError(f"Existing source is not a directory: {target}")
+    git_dir = target / ".git"
+    if git_dir.is_symlink() or (git_dir.exists() and not git_dir.is_dir()):
+        raise ValueError(f"Existing source uses an external Git directory: {target}")
+    remote = subprocess.run(["git", "-C", str(target), "remote", "get-url", "origin"],
+                            text=True, capture_output=True) if git_dir.is_dir() else None
+    if remote is not None and remote.returncode == 0 and remote.stdout.strip() != source["url"]:
+        raise ValueError(f"Existing source origin differs: {target}; refusing to modify it")
+    if remote is None or remote.returncode != 0:
+        if state and state["phase"] == "cloning":
+            return "incomplete"
+        raise ValueError(f"Cannot verify existing source origin: {target}; refusing to modify it")
+    if state and state["phase"] in ("cloning", "checkout") and state.get("failed"):
+        return "incomplete"
+    if unpopulated_clone(target) and (state is None or state["phase"] != "ready"):
+        return "unpopulated"
+    # Earlier installers left a populated tree without an index on checkout failure.
+    # New installers also track failures with an index or a partially created clone.
+    if ((state and state["phase"] in ("cloning", "checkout")) or
+            (state is None and not (git_dir / "index").exists())):
+        return "incomplete"
+    actual = subprocess.check_output(["git", "-C", str(target), "rev-parse", "HEAD"], text=True).strip()
+    if actual != source["commit"]:
+        raise ValueError(f"Existing source revision differs: {target}; refusing to reset it")
+    if source.get("patch"):
+        dirty = subprocess.check_output(["git", "-C", str(target), "status", "--porcelain=v1", "-z", "--untracked-files=all"], text=True)
+        recognized = not dirty or matches_patch(target, patch_files(source), dirty)
+    else:
+        dirty = subprocess.check_output(["git", "-C", str(target), "diff", "--name-only", "HEAD"], text=True)
+        recognized = not dirty
+    if not recognized:
+        raise ValueError(f"Existing source has unrecognized changes: {target}; refusing to modify it")
+    return "ready"
+
+
+def preserve_incomplete_source(prefix, source):
+    """Move, never delete, the failed checkout and its Git metadata."""
+    directory = prefix / "source-recovery"
+    if directory.is_symlink() or not directory.resolve().is_relative_to(prefix.resolve()):
+        raise ValueError(f"Recovery directory escapes installation prefix: {directory}")
+    backup = directory / (source["name"] + "-" + uuid.uuid4().hex)
+    backup.mkdir(parents=True)
+    target = prefix / "sources" / source["name"]
+    state_path = source_state_path(prefix, source)
+    write_json(backup / "recovery.json", {
+        "schema_version": 1, "source": source, "original_path": str(target),
+        "backup_path": str(backup / "source"),
+        "previous_state": json.loads(state_path.read_text()) if state_path.exists() else None})
+    target.rename(backup / "source")
+    print(f"[setup] Preserved incomplete source: {backup / 'source'}", flush=True)
 
 
 def project_snapshot(root, prefix, name):
@@ -210,10 +312,10 @@ def install_plan(profile, prefix, root, *, python=None, lock=None) -> dict:
     return {"profile": profile, "prefix": str(prefix), "python_version": spec["python"],
             "python": str(binary), "requirements_sha256": spec["requirements_sha256"],
             "commands": commands, "sources": sources, "first_party_snapshots": projects, "lock_release": lock["release"],
-            "eula_required": profile == "simulation", "system_requirements": ["git", "C/C++ compiler", "ffmpeg", "OpenGL/Vulkan system libraries"]}
+            "eula_required": profile == "simulation", "system_requirements": ["git", "git-lfs", "C/C++ compiler", "ffmpeg", "OpenGL/Vulkan system libraries"]}
 
 
-def install(plan: dict, *, accept_eula=False) -> dict:
+def install(plan: dict, *, accept_eula=False, recover_sources=()) -> dict:
     if platform.system() != "Linux" or platform.machine() not in ("x86_64", "AMD64"):
         raise RuntimeError("This release is validated for Linux x86_64 only")
     if plan["eula_required"] and not accept_eula:
@@ -222,12 +324,29 @@ def install(plan: dict, *, accept_eula=False) -> dict:
     marker = prefix / ".piper-managed.json"
     if prefix.exists() and any(prefix.iterdir()) and not marker.is_file():
         raise ValueError(f"Refusing to modify an existing unmanaged prefix: {prefix}; choose a new --prefix")
+    recover_sources = set(recover_sources)
+    unknown = recover_sources - {source["name"] for source in plan["sources"]}
+    if unknown:
+        raise ValueError(f"Unknown recovery source for this profile: {', '.join(sorted(unknown))}")
+    if marker.exists() and json.loads(marker.read_text()) != {
+            "schema_version": 1, "managed_by": "piper-bench", "release": plan["lock_release"]}:
+        raise ValueError("Prefix ownership/release differs; choose a new installation prefix")
+    if plan["sources"]:
+        check_source_tools()
+    source_states = {source["name"]: inspect_source(prefix, source) for source in plan["sources"]}
+    for source in plan["sources"]:
+        if source_states[source["name"]] == "incomplete" and source["name"] not in recover_sources:
+            raise ValueError(f"Incomplete source has unrecognized changes: {source['name']}. {recovery_hint(source)}")
     prefix.mkdir(parents=True, exist_ok=True)
     if not marker.exists():
         write_json(marker, {"schema_version": 1, "managed_by": "piper-bench", "release": plan["lock_release"]})
     elif json.loads(marker.read_text()) != {"schema_version": 1, "managed_by": "piper-bench", "release": plan["lock_release"]}:
         raise ValueError("Prefix ownership/release differs; choose a new installation prefix")
     (prefix / "sources").mkdir(exist_ok=True)
+    for source in plan["sources"]:
+        if source_states[source["name"]] == "incomplete":
+            preserve_incomplete_source(prefix, source)
+            source_states[source["name"]] = "absent"
     cfg_path = prefix / "deployment.json"
     cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else {
         "schema_version": 1, "prefix": str(prefix), "profiles": {}, "sources": {}, "assets_dir": str(prefix / "assets")}
@@ -252,34 +371,19 @@ def install(plan: dict, *, accept_eula=False) -> dict:
     for command in plan["commands"]:
         if command[1:3] == ["-m", "venv"] and Path(plan["python"]).exists():
             continue
+        source_command = None
         if command[:2] == ["git", "clone"]:
             target = Path(command[-1])
-            if target.exists():
-                source = next(s for s in plan["sources"] if target.name == s["name"])
-                actual = subprocess.check_output(["git", "-C", str(target), "rev-parse", "HEAD"], text=True).strip()
-                if actual != source["commit"]:
-                    raise ValueError(f"Existing source revision differs: {target}; refusing to reset it")
-                if unpopulated_clone(target):
-                    remote = subprocess.check_output(
-                        ["git", "-C", str(target), "remote", "get-url", "origin"], text=True).strip()
-                    if remote != source["url"]:
-                        raise ValueError(f"Unpopulated source origin differs: {target}; refusing to check it out")
-                    recognized = True
-                elif source.get("patch"):
-                    dirty = subprocess.check_output(["git", "-C", str(target), "status", "--porcelain=v1", "-z", "--untracked-files=all"], text=True)
-                    recognized = not dirty or matches_patch(target, patch_files(source), dirty)
-                else:
-                    dirty = subprocess.check_output(["git", "-C", str(target), "diff", "--name-only", "HEAD"], text=True)
-                    recognized = not dirty
-                if not recognized:
-                    raise ValueError(f"Existing source has unrecognized changes: {target}; refusing to modify it")
+            source_command = next(s for s in plan["sources"] if target.name == s["name"])
+            if source_states[source_command["name"]] != "absent":
                 continue
+            record_source_state(prefix, source_command, "cloning")
         if command[0] == "git" and "checkout" in command:
             target = Path(command[2])
-            actual = subprocess.run(["git", "-C", str(target), "rev-parse", "HEAD"], text=True, capture_output=True)
-            if (actual.returncode == 0 and actual.stdout.strip() == command[-1]
-                    and not unpopulated_clone(target)):
+            source_command = next(s for s in plan["sources"] if target.name == s["name"])
+            if source_states[source_command["name"]] == "ready":
                 continue
+            record_source_state(prefix, source_command, "checkout")
         if command[0] == "git" and "apply" in command:
             reverse = subprocess.run(command[:3] + ["apply", "--reverse", "--check", command[-1]], capture_output=True)
             if reverse.returncode == 0:
@@ -287,10 +391,19 @@ def install(plan: dict, *, accept_eula=False) -> dict:
         try:
             _run(command, env=env)
         except subprocess.CalledProcessError as exc:
+            if source_command is not None:
+                phase = "cloning" if command[:2] == ["git", "clone"] else "checkout"
+                record_source_state(prefix, source_command, phase, failed=True)
             write_json(prefix / f"setup-{plan['profile']}.json", {
                 "installed": False, "runtime_verified": False, "profile": plan["profile"],
                 "failed_command": command, "returncode": exc.returncode})
+            if source_command is not None:
+                raise ValueError(f"Source command failed (exit {exc.returncode}). {recovery_hint(source_command)}") from exc
             raise
+        if source_command is not None:
+            phase = "checkout" if command[:2] == ["git", "clone"] else "ready"
+            record_source_state(prefix, source_command, phase)
+            source_states[source_command["name"]] = "unpopulated" if phase == "checkout" else "ready"
     check = subprocess.run([plan["python"], "-m", "pip", "check"], text=True, capture_output=True, env=env)
     metadata = classify_pip_check(check.stdout + check.stderr, check.returncode, plan["profile"])
     cfg["profiles"][plan["profile"]] = {"python": plan["python"], "requirements_sha256": plan["requirements_sha256"],
@@ -313,6 +426,8 @@ def main(argv=None) -> int:
     parser.add_argument("--python", help="Interpreter used to create this profile's isolated environment")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--accept-eula", action="store_true")
+    parser.add_argument("--recover-source", action="append", default=[], metavar="NAME",
+                        help="Preserve an incomplete source checkout in source-recovery/ and clone it again; repeat for multiple sources")
     args = parser.parse_args(argv)
     plan = install_plan(args.profile, args.prefix, project_root(args.project_root), python=args.python)
     if args.dry_run:
@@ -324,7 +439,7 @@ def main(argv=None) -> int:
     version = subprocess.check_output([interpreter, "-c", "import sys; print('%d.%d'%sys.version_info[:2])"], text=True).strip()
     if version != plan["python_version"]:
         parser.error(f"Expected Python {plan['python_version']}, got {version}")
-    result = install(plan, accept_eula=args.accept_eula)
+    result = install(plan, accept_eula=args.accept_eula, recover_sources=args.recover_source)
     print(json.dumps(result, indent=2))
     return 0 if result["installed"] else 1
 
