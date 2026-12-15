@@ -32,8 +32,11 @@ horizons, normalization and temporal stride. This entrypoint does not convert
 the asymmetric, stride-1 or stride-2 models into the same architecture.
 
 The formal entrypoint reads `model.training_mode` from the checkpoint's
-`config.yaml`. Supported modes are `action_only`, `joint` and `rgb_action`.
-It sets recording accordingly, without requiring a second modality flag. It
+`config.yaml`. Supported modes are `action_only`, `joint`, `rgb_action`,
+`rgb_action_event` and `rgb_diff_action`. The two [SP4 variants](ewm_sp4.md)
+with event-conditioned RGB targets require the current event frame. The first
+records RGB forecasts and the second records bipolar luma differences.
+The launcher selects recording automatically and
 never enables inline event decoding.
 
 ## ID and OOD conditions
@@ -43,7 +46,7 @@ Choose one or more of `id`, `lighting_ood`, `blur_ood`, `background_ood`,
 are executed serially within each task by the existing suite runner.
 
 The scene definitions remain in
-[`dynamic_evaluation.py`](../Event-DataCollection/scripts/piper_tasks/dynamic_evaluation.py)
+[`dynamic_evaluation.py`](../benchmark/src/piper_bench/protocols/dynamic_evaluation.py)
 and its existing imaging/background helpers. The wrapper does not duplicate or
 alter success criteria, task limits, seeds, rendering, or perturbation strength.
 

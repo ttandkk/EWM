@@ -4,6 +4,8 @@
 
 | 文档 | 用途 |
 | --- | --- |
+| [SP4 训练与测评](ewm_sp4.md) | 7 个预设、RGB 缓存、差分标定、验证与训练 |
+| [SP4 消融](../experiments/ewm_ablations/README.md) | 独立工作树中的 Prune16 和 Current Event Action |
 | [正式测评协议](evaluation_protocol.md) | continuous/min8、等效延迟、编译和视觉预测记录 |
 | [产物保留清单](artifact_retention_20261110.md) | 五模型最终 ID/OOD、分段补测、冗余度实验及删除候选；不执行删除 |
 | [八任务采集协议](piper_eight_task_collection_eval_protocol_v1.md) | 数据和任务判据；历史段落与当前更新分开阅读 |

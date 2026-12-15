@@ -74,7 +74,18 @@ OpenWAM/configs/train_ewm_eight_action_only.yaml
 OpenWAM/configs/train_ewm_eight_rgb_action.yaml
 OpenWAM/configs/train_ewm_event_only.yaml
 OpenWAM/configs/train_ewm_rgb_action_piper.yaml
+OpenWAM/configs/train_ewm_sp4.yaml
+OpenWAM/configs/train_ewm_sp4_event_action_large.yaml
+OpenWAM/configs/train_ewm_sp4_event_action_small.yaml
+OpenWAM/configs/train_ewm_sp4_rgb_action_event_large.yaml
+OpenWAM/configs/train_ewm_sp4_rgb_action_event_medium.yaml
+OpenWAM/configs/train_ewm_sp4_rgb_action_large.yaml
+OpenWAM/configs/train_ewm_sp4_rgb_action_small.yaml
+OpenWAM/configs/train_ewm_sp4_rgb_diff_medium.yaml
 OpenWAM/configs/train_openwam_action_only.yaml
+OpenWAM/configs/train_openwam_alpha_piper.yaml
+OpenWAM/configs/train_openwam_alpha_piper_balanced.yaml
+OpenWAM/configs/train_openwam_alpha_piper_balanced_60k.yaml
 OpenWAM/configs/train_openwam_piper_rgb.yaml
 OpenWAM/docker/.env.example
 OpenWAM/docker/Dockerfile
@@ -120,6 +131,10 @@ OpenWAM/openwam/dataloader/libero.py
 OpenWAM/openwam/dataloader/mixture.py
 OpenWAM/openwam/dataloader/muka_franka.py
 OpenWAM/openwam/dataloader/oxe_droid.py
+OpenWAM/openwam/dataloader/piper_alpha.py
+OpenWAM/openwam/dataloader/piper_alpha_cache.py
+OpenWAM/openwam/dataloader/piper_alpha_sampler.py
+OpenWAM/openwam/dataloader/piper_eef.py
 OpenWAM/openwam/dataloader/piper_rgb.py
 OpenWAM/openwam/dataloader/piper_training_data.py
 OpenWAM/openwam/dataloader/registry.py
@@ -145,6 +160,7 @@ OpenWAM/openwam/dataloader/utils/lerobotv3.py
 OpenWAM/openwam/dataloader/utils/normalization.py
 OpenWAM/openwam/dataloader/utils/oxe_schema.py
 OpenWAM/openwam/dataloader/utils/poses.py
+OpenWAM/openwam/dataloader/utils/rgb_frame_cache.py
 OpenWAM/openwam/dataloader/utils/stats_computation/__init__.py
 OpenWAM/openwam/dataloader/utils/stats_computation/agibotworld_stats_computation.py
 OpenWAM/openwam/dataloader/utils/stats_computation/ebench_stats_computation.py
@@ -194,6 +210,7 @@ OpenWAM/openwam/model/architectures/ewm_inference.py
 OpenWAM/openwam/model/architectures/lean_event_codec.py
 OpenWAM/openwam/model/architectures/lean_rgb_codec.py
 OpenWAM/openwam/model/architectures/registry.py
+OpenWAM/openwam/model/architectures/rgb_difference.py
 OpenWAM/openwam/model/architectures/single_system/__init__.py
 OpenWAM/openwam/model/architectures/single_system/moe.py
 OpenWAM/openwam/model/architectures/single_system/state.py
@@ -336,6 +353,7 @@ OpenWAM/openwam/train/utils/seeding.py
 OpenWAM/openwam/train/utils/training_utils.py
 OpenWAM/pyproject.toml
 OpenWAM/pytest.ini
+OpenWAM/scripts/cache_piper_alpha.py
 OpenWAM/scripts/deploy.py
 OpenWAM/scripts/deploy.sh
 OpenWAM/scripts/download_assets/download_benchmark_data.py
@@ -389,11 +407,14 @@ OpenWAM/scripts/train.sh
 OpenWAM/scripts/train_ewm/__init__.py
 OpenWAM/scripts/train_ewm/build_ewm_action_only_cache.py
 OpenWAM/scripts/train_ewm/build_ewm_event_frame_cache.py
+OpenWAM/scripts/train_ewm/build_rgb_cache.py
+OpenWAM/scripts/train_ewm/calibrate_rgb_diff.py
 OpenWAM/scripts/train_ewm/prepare_piper_action_eight.py
 OpenWAM/scripts/train_ewm/prepare_piper_current_dino.py
 OpenWAM/scripts/train_ewm/prepare_piper_dynamic_data.py
 OpenWAM/scripts/train_ewm/prepare_piper_eight.py
 OpenWAM/scripts/train_ewm/profile_ewm_p8_dual_ada2.sbatch
+OpenWAM/scripts/train_ewm/sp4_config.py
 OpenWAM/scripts/train_ewm/train_ewm.py
 OpenWAM/scripts/train_ewm/train_ewm.sh
 OpenWAM/scripts/train_ewm/train_ewm_action_only.py
@@ -403,6 +424,8 @@ OpenWAM/scripts/train_ewm/train_ewm_event_action.sh
 OpenWAM/scripts/train_ewm/train_ewm_event_action_conveyor.sh
 OpenWAM/scripts/train_ewm/train_ewm_rgb_action.sh
 OpenWAM/scripts/train_ewm/train_ewm_rgb_action_conveyor.sh
+OpenWAM/scripts/train_ewm/validate_rgb_cache.py
+OpenWAM/scripts/train_ewm/verify_sp4.py
 OpenWAM/tests/__init__.py
 OpenWAM/tests/_assets.py
 OpenWAM/tests/benchmarks/fake_libero_labtasker_runtime.py
@@ -544,6 +567,7 @@ OpenWAM/tests/test_ewm_server_compile_error_policy.py
 OpenWAM/tests/test_ewm_server_probe.py
 OpenWAM/tests/test_ewm_simple_checkpoint.py
 OpenWAM/tests/test_ewm_source_batch_sampler.py
+OpenWAM/tests/test_ewm_sp4.py
 OpenWAM/tests/test_ewm_tail_mask.py
 OpenWAM/tests/test_ewm_temporal_sampling.py
 OpenWAM/tests/test_external_encoder.py
@@ -561,6 +585,8 @@ OpenWAM/tests/test_openwam_trainer.py
 OpenWAM/tests/test_optimizer_groups.py
 OpenWAM/tests/test_optimizer_update_budget.py
 OpenWAM/tests/test_padding_masks.py
+OpenWAM/tests/test_piper_alpha.py
+OpenWAM/tests/test_piper_alpha_cache.py
 OpenWAM/tests/test_piper_dynamic_training_data.py
 OpenWAM/tests/test_piper_final_protocol.py
 OpenWAM/tests/test_policy_binary_projection.py
@@ -648,6 +674,7 @@ benchmark/src/piper_bench/deployment/doctor.py
 benchmark/src/piper_bench/deployment/process.py
 benchmark/src/piper_bench/deployment/setup.py
 benchmark/src/piper_bench/evaluation/__init__.py
+benchmark/src/piper_bench/evaluation/arguments.py
 benchmark/src/piper_bench/evaluation/constants.py
 benchmark/src/piper_bench/evaluation/controllers.py
 benchmark/src/piper_bench/evaluation/event_visualization.py
@@ -850,6 +877,7 @@ benchmark/tests/test_legacy_policy_entrypoints.py
 benchmark/tests/test_process_environment.py
 benchmark/tests/test_public_cli.py
 benchmark/tests/test_replay.py
+benchmark/tests/test_setup_recovery.py
 benchmark/tests/test_tasks_migration.py
 benchmark/tests/test_tasks_startup.py
 benchmark/tests/test_usd_compat.py
@@ -870,6 +898,7 @@ docs/evaluation_protocol.md
 docs/event_future_correction.md
 docs/ewm_d768_l12_reconstruction_experiment.md
 docs/ewm_experiment_plan_20261104.md
+docs/ewm_sp4.md
 docs/external_data.md
 docs/figure.md
 docs/github-upload-files.txt
@@ -944,6 +973,10 @@ docs/speed_ood_probe_runs.csv
 docs/speed_probe_rgb.md
 docs/visualize.md
 ewm
+experiments/ewm_ablations/README.md
+experiments/ewm_ablations/implementation.patch
+experiments/ewm_ablations/train_ewm_current_event_action.yaml
+experiments/ewm_ablations/train_ewm_prune16.yaml
 launch/README.md
 launch/freeze.py
 launch/slurm/submit_evaluation.py
@@ -967,6 +1000,7 @@ policies/src/piper_policies/resources.py
 policies/src/piper_policies/server.py
 policies/tests/fixtures/hello_joint.json
 policies/tests/fixtures/openwam_piper_legacy_stats.json
+policies/tests/fixtures/openwam_piper_legacy_stats.npy
 policies/tests/test_ewm_native.py
 policies/tests/test_ewm_optimization.py
 policies/tests/test_native_layout.py

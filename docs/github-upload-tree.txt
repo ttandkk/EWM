@@ -1,16 +1,13 @@
-GitHub 源码上传目录（精简发布）
-生成时间：2026-11-12T07:41:51.380724+00:00
-候选文件：1060 个；完整列表见 docs/github-upload-files.txt。
-依据：仍存在的已跟踪文件 + 未被 Git 忽略的未跟踪文件；本地已删除文件不计入。
-已将四个排除目录的 84 个旧文件从 Git 索引移除，本地文件未删除。
-源码新增/修改尚未暂存，未执行 commit 或 push。
-目录展开至两级，数量包含全部子目录文件。
+EWM 源码发布清单
+Git 索引共 1094 个文件，逐文件列表见 docs/github-upload-files.txt。
+下列目录展开至两级，括号内计入全部子目录。
+本地数据集、模型权重、运行环境、日志、缓存与测评结果未纳入。
 
 EWM/
 ├── .gitattributes
 ├── .gitignore
 ├── AGENTS.md
-├── OpenWAM/  [607 files]
+├── OpenWAM/  [633 files]
 │   ├── .github/  [2 files]
 │   ├── .gitignore
 │   ├── .gitmodules
@@ -22,26 +19,26 @@ EWM/
 │   ├── README.md
 │   ├── assets/  [14 files]
 │   ├── compose.yaml
-│   ├── configs/  [50 files]
+│   ├── configs/  [61 files]
 │   ├── docker/  [16 files]
 │   ├── docs/  [4 files]
-│   ├── openwam/  [238 files]
+│   ├── openwam/  [244 files]
 │   ├── pyproject.toml
 │   ├── pytest.ini
-│   ├── scripts/  [67 files]
-│   └── tests/  [205 files]
+│   ├── scripts/  [73 files]
+│   └── tests/  [208 files]
 ├── README.md
-├── benchmark/  [244 files]
+├── benchmark/  [246 files]
 │   ├── migration-map.json
 │   ├── pyproject.toml
-│   ├── src/  [227 files]
-│   └── tests/  [15 files]
+│   ├── src/  [228 files]
+│   └── tests/  [16 files]
 ├── deployment/  [4 files]
 │   ├── README.md
 │   ├── activate_training.sh
 │   ├── install.sh
 │   └── runtime_env.sh
-├── docs/  [86 files]
+├── docs/  [87 files]
 │   ├── README.md
 │   ├── artifact_retention_20261110.json
 │   ├── artifact_retention_20261110.md
@@ -55,6 +52,7 @@ EWM/
 │   ├── event_future_correction.md
 │   ├── ewm_d768_l12_reconstruction_experiment.md
 │   ├── ewm_experiment_plan_20261104.md
+│   ├── ewm_sp4.md
 │   ├── external_data.md
 │   ├── figure.md
 │   ├── github-upload-files.txt
@@ -75,15 +73,17 @@ EWM/
 │   ├── speed_probe_rgb.md
 │   └── visualize.md
 ├── ewm
+├── experiments/  [4 files]
+│   └── ewm_ablations/  [4 files]
 ├── launch/  [3 files]
 │   ├── README.md
 │   ├── freeze.py
 │   └── slurm/  [1 files]
-├── policies/  [36 files]
+├── policies/  [37 files]
 │   ├── README.md
 │   ├── pyproject.toml
 │   ├── src/  [16 files]
-│   ├── tests/  [8 files]
+│   ├── tests/  [9 files]
 │   └── validation/  [10 files]
 └── scripts/  [75 files]
     ├── check_groot_compile.py
@@ -161,13 +161,3 @@ EWM/
     ├── train_groot_eight.sbatch
     ├── train_piper_rgb_baseline.sh
     └── verify_piper_rgb_baselines.py
-
-本次明确排除，原工作区保留：migration/、Event-DataCollection/、根 assets/、archive/。
-运行所需资产和部署锁保留在 benchmark/src/piper_bench/resources/。
-仍使用的环境选择脚本为 deployment/runtime_env.sh 和 deployment/activate_training.sh。
-FastWAM 补丁及其许可在 benchmark 包内；旧 GR00T 适配未纳入本次发布。
-
-同时排除：环境、第三方工作树、数据集、权重、tmp/、logs/、results/、输出、缓存及凭据。
-新部署、采集和测评使用 ./ewm；scripts/ 中历史作业可能仍依赖原工作区。
-本清单不表示已安装新环境、完成训练或运行新的 GPU 验收。
-提交时应包含既有修改和删除记录；本清单不会自动更新。

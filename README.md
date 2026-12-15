@@ -4,6 +4,8 @@
 
 当前八任务为 `conveyor`、`moving_carton`、`turntable_cups`、`rotating_tube`、`tennis_rolling`、`tennis_falling`、`tennis_parabolic`、`tennis_container`。
 
+新增的 [SP4 训练指南](docs/ewm_sp4.md) 包含 7 个八任务预设，覆盖不同视觉专家宽度、当前事件条件下的 RGB 预测和 RGB 亮度差分预测。另见 [Prune16 与 Current Event Action 消融](experiments/ewm_ablations/README.md) 和 [OpenWAM-α 微调](docs/piper_rgb_baselines.md)。
+
 ## 安装与统一入口
 
 任务、传感器、成功判据、采集与测评的唯一实现已迁入可安装的 `benchmark/src/piper_bench`；EWM、OpenWAM、FastWAM 的模型加载与归一化由独立的 `policies/src/piper_policies` 服务负责。仿真不再读取模型的 Hydra 配置。
@@ -85,7 +87,7 @@ OOD 条件名为 `lighting_ood blur_ood background_ood speed_ood`，可通过 `-
 
 ## 训练与基线
 
-EWM 三组八任务训练预设：
+原有三组八任务预设继续保留。
 
 - `OpenWAM/configs/train_ewm_eight_action_only.yaml`
 - `OpenWAM/configs/train_ewm_eight_rgb_action.yaml`
