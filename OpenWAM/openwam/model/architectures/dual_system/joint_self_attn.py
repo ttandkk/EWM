@@ -188,6 +188,7 @@ class DualSystemSelfAttnArchitecture(BaseWAMArchitecture):
         if not compile_enabled(compile_cfg, default=False, strict=True):
             return
 
+        self.compiled_mot_calls = 0
         section = self_attn_compile_cfg(compile_cfg)
         if not section_enabled(section, default=True):
             logger.info("dual self-attn MoT compile disabled by config; running eager.")
@@ -286,6 +287,7 @@ class DualSystemSelfAttnArchitecture(BaseWAMArchitecture):
         if compiled_loop is not None and not use_gradient_checkpointing and not use_gradient_checkpointing_offload:
             try:
                 vstate, astate = compiled_loop(vstate, astate)
+                self.compiled_mot_calls += 1
             except Exception as exc:
                 self._compiled_mot_run_joint_loop = None
                 logger.warning("dual self-attn compiled MoT loop failed; falling back to eager: %s", exc)

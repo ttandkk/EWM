@@ -12,15 +12,23 @@ export WANDB_MODE="${WANDB_MODE:-disabled}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 case "$baseline" in
   prepare)
-    exec "$PIPER_PROJECT_ROOT/envs/lerobot/bin/python" "$PIPER_PROJECT_ROOT/scripts/prepare_piper_rgb_baselines.py" --output "$PIPER_RGB_DATA_ROOT" "$@"
+    exec "${PIPER_WRITER_PYTHON:-$PIPER_PROJECT_ROOT/envs/lerobot/bin/python}" "$PIPER_PROJECT_ROOT/scripts/prepare_piper_rgb_baselines.py" --output "$PIPER_RGB_DATA_ROOT" "$@"
     ;;
-  openwam)
+  openwam|openwam-alpha)
     test -f "$PIPER_RGB_DATA_ROOT/manifest.json"
+    preset=train_openwam_piper_rgb
+    if [[ "$baseline" == openwam-alpha ]]; then
+      preset=train_openwam_alpha_piper
+      export OPENWAM_ALPHA_CKPT="${OPENWAM_ALPHA_CKPT:-$PIPER_PROJECT_ROOT/pretrained/OpenWAM-Alpha}"
+      test -s "$OPENWAM_ALPHA_CKPT/config.yaml"
+      test -s "$PIPER_RGB_DATA_ROOT/openwam_alpha_normalization_stats.npy"
+    fi
     export DIFFSYNTH_MODEL_BASE_PATH="$PIPER_PROJECT_ROOT/pretrained"
     export LD_LIBRARY_PATH="$PIPER_PROJECT_ROOT/envs/torchcodec_ffmpeg7/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     cd "$PIPER_PROJECT_ROOT/OpenWAM"
-    exec "$PIPER_PROJECT_ROOT/envs/openwam/bin/torchrun" --standalone --nproc_per_node="${NPROC_PER_NODE:-1}" \
-      scripts/train.py --config-name train_openwam_piper_rgb "$@"
+    export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+    exec "${OPENWAM_PYTHON:-$PIPER_PROJECT_ROOT/envs/openwam/bin/python}" -m torch.distributed.run --standalone --nproc_per_node="${NPROC_PER_NODE:-1}" \
+      scripts/train.py --config-name "$preset" "$@"
     ;;
   fastwam|fastwam-text-cache)
     test -f "$PIPER_RGB_DATA_ROOT/manifest.json"
@@ -66,7 +74,7 @@ PY
       --output-dir "$PIPER_PROJECT_ROOT/Isaac-GR00T/outputs/piper_rgb" "$@"
     ;;
   *)
-    printf '%s\n' 'Usage: bash scripts/train_piper_rgb_baseline.sh prepare|openwam|fastwam-text-cache|fastwam|groot [native CLI overrides]'
+    printf '%s\n' 'Usage: bash scripts/train_piper_rgb_baseline.sh prepare|openwam|openwam-alpha|fastwam-text-cache|fastwam|groot [native CLI overrides]'
     [[ "$baseline" == help ]] || exit 2
     ;;
 esac

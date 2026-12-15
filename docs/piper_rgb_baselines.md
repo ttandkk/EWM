@@ -1,5 +1,31 @@
 # Piper 八任务 RGB 基线数据接入
 
+## 官方 OpenWAM-α 的 Piper 八任务微调
+
+`train_openwam_alpha_piper` 从官方 `OpenWAM/OpenWAM-Alpha-Pretrain-Foundation-Model`
+的 step 154000 严格加载视频、动作及状态权重，然后给视频 DiT 注入 rank 16 的 LoRA。
+动作专家和状态投影全量微调。基座目录需包含 config.yaml、safetensors 和 tokenizer/。
+
+八任务共用下文的双视角 RGB 导出，以 30 Hz 对齐 32 个连续动作和 9 帧 RGB
+（k, k+4, …, k+32）。单臂占用 α 的槽位 0–9，其余 70 维及回合末尾的填充步均有掩码。
+状态来自六关节正运动学的 TCP 位姿和两指开度。动作采用当前任务的相对 IK 命令，
+平移与轴角应用控制器的 0.5 缩放，旋转用矩阵前两列表示。夹爪 -1 为闭、+1 为开。
+训练归一化仅使用训练集，部署将预测从 80 维还原为模拟器所需的 7 维命令。
+
+```bash
+# 在仓库根目录执行。OPENWAM_PYTHON 指向可运行 torchrun 和 DeepSpeed 的 Python。
+export PIPER_RGB_DATA_ROOT="$PWD/tmp/training_data_cache/piper_rgb_dynamic_v1"
+export OPENWAM_ALPHA_CKPT="$PWD/pretrained/OpenWAM-Alpha"
+# 第一次准备 RGB 导出时使用 scripts/train_piper_rgb_baseline.sh prepare。
+PYTHONPATH="$PWD/OpenWAM" "$OPENWAM_PYTHON" -m openwam.dataloader.piper_alpha "$PIPER_RGB_DATA_ROOT"
+# 在已分配的 GPU 上运行；正式预算默认为 30,000 次优化器更新。
+NPROC_PER_NODE=2 PIPER_BATCH_SIZE=1 bash scripts/train_piper_rgb_baseline.sh openwam-alpha
+```
+
+可选配置包括均衡采样的 `train_openwam_alpha_piper_balanced`（80k）和
+`train_openwam_alpha_piper_balanced_60k`。将 `PIPER_WRITER_PYTHON` 指向独立的
+writer 环境，按实际安装位置配置 CUDA_HOME 和共享库搜索路径。
+
 > 2026-11-10发布整理：当前八任务接入以本文件第一节为准，下方2026-10-18段落保留历史状态。FastWAM固定版本和本地Piper/LoRA补丁位于`benchmark/src/piper_bench/resources/deployment/`；当前安装器按所选profile使用它们，已有工作树不覆盖。最新B16/B32随机初始化吞吐实验及源码按 [产物保留清单](artifact_retention_20261110.md) 保存，它们不是正式预训练模型的收敛验证。
 
 ## 当前协议：2026-11-10 Wan LoRA 对齐

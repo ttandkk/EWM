@@ -1,0 +1,26 @@
+defaults:
+  - train_openwam_piper_rgb
+  - override model: dual_system
+  - _self_
+
+model:
+  architecture:
+    action_dim: 80
+    state_dim: 80
+
+dataloader:
+  type: piper_alpha
+  encoding_cache_dir: ${oc.env:OPENWAM_ALPHA_ENCODING_CACHE,null}
+  num_frames: 33
+  video_stride: 4
+  height: 384
+  width: 320
+  multiview: true
+  camera_layout: [observation.images.cam0, observation.images.cam_wrist, null]
+  unify_action: true
+  unify_action_map: [0-9]
+
+training:
+  weight_decay: 0.01
+  finetune_ckpt_path: ${oc.env:OPENWAM_ALPHA_CKPT,../pretrained/OpenWAM-Alpha}
+  output_path: outputs/openwam_alpha_piper

@@ -1,0 +1,11 @@
+defaults:
+  - train_openwam_alpha_piper_balanced
+  - _self_
+
+training:
+  max_optimizer_steps: 60000
+  output_path: outputs/openwam_alpha_piper_balanced_60k
+
+project:
+  wandb:
+    run_name: piper-alpha-balanced-60k

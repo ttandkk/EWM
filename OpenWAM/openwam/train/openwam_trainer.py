@@ -138,17 +138,27 @@ class OpenWAMTrainer:
             resolved_arch.canonical.variant,
         )
 
-        # Device placement: skip .to(device) when initialize_model_on_cpu and a real
-        # training Accelerator is present — DeepSpeed's prepare() then handles the move.
-        _init_on_cpu = bool(t.get("initialize_model_on_cpu", False))
-        if not (_init_on_cpu and self.accelerator is not None):
-            self.architecture.set_dtype_device(self.architecture.dtype, self.architecture.device)
-
         # --- Freeze: declared per-architecture in the model yaml (freeze:);
         # freeze_modules silently skips paths absent on a given architecture.
         freeze_list = list(getattr(m, "freeze", []))
         for name in self.architecture.freeze_modules(freeze_list):
             logger.info("Frozen: %s", name)
+
+        cache = getattr(dataset, "encoding_cache", None)
+        if cache is not None:
+            from openwam.train.utils.checkpointing import find_latest_weights
+            from openwam.train.utils.ckpt_model_loader import _resolve_ckpt_source
+
+            if not finetune_path:
+                raise ValueError("Cached Piper training requires the source foundation weights")
+            directory, explicit = _resolve_ckpt_source(finetune_path)
+            cache.detach_frozen_encoders(self.architecture, explicit or find_latest_weights(directory))
+
+        # Device placement: skip .to(device) when initialize_model_on_cpu and a real
+        # training Accelerator is present — DeepSpeed's prepare() then handles the move.
+        _init_on_cpu = bool(t.get("initialize_model_on_cpu", False))
+        if not (_init_on_cpu and self.accelerator is not None):
+            self.architecture.set_dtype_device(self.architecture.dtype, self.architecture.device)
 
         # Initialize all schedulers (video + action) inside architecture
         self.architecture.init_training_schedulers(1000)
@@ -427,6 +437,9 @@ class OpenWAMTrainer:
         from openwam.dataloader.mixture import MixtureDataset
 
         t = self.cfg.training
+        if cfg_get(getattr(self.cfg, "dataloader", None), "task_balanced", False):
+            from openwam.dataloader.piper_alpha_sampler import build_balanced_loader
+            return build_balanced_loader(self, batch_size)
         shuffle = not isinstance(self.dataset, MixtureDataset)
         kwargs: dict = dict(
             batch_size=batch_size,

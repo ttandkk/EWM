@@ -90,6 +90,10 @@ def capture(monkeypatch):
         def load_checkpoint(self, weights):
             captured["loaded"] = weights
 
+        def enable_video_lora(self, config):
+            assert "loaded" in captured
+            captured["injected"] = config
+
     def _build(name, params, **kw):
         captured["registry_name"] = name
         captured["params"] = params
@@ -98,6 +102,20 @@ def capture(monkeypatch):
     monkeypatch.setattr("openwam.model.build_architecture", _build, raising=True)
     monkeypatch.setattr(cml, "find_latest_weights", lambda d: "w.safetensors", raising=True)
     return captured
+
+
+@pytest.mark.parametrize("adapted", [False, True])
+def test_lora_warmstart_is_strict_before_new_adapter_initialization(tmp_path, capture, adapted):
+    lora = {"rank": 16, "alpha": 16}
+    source = _write_ckpt_cfg(tmp_path, **({"architecture__video_lora": lora} if adapted else {}))
+    live = _live_cfg(architecture__video_lora=lora)
+    cml.build_architecture_from_ckpt_dir(source, weights_required=True, override_cfg=live)
+    assert live.model.architecture.video_lora == lora
+    assert capture["loaded"] == "w.safetensors"
+    if adapted:
+        assert capture["params"]["video_lora"] == lora and "injected" not in capture
+    else:
+        assert "video_lora" not in capture["params"] and capture["injected"] == lora
 
 
 def test_live_model_cfg_overrides_the_ckpt_config(tmp_path, capture):

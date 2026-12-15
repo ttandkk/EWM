@@ -277,6 +277,13 @@ def build_architecture_from_ckpt_dir(ckpt_dir: str, *, weights_required: bool, o
     vb_params["_materialize_weights"] = not weights_required
 
     logger.info("[%s] building architecture from self-contained ckpt dir: %s", tag, ckpt_dir)
+    # A foundation checkpoint has no adapter tensors. Load it strictly first,
+    # then initialize adapters on the materialized base weights. Adapted
+    # checkpoints keep the usual strict reconstruction path on resume/finetune.
+    new_lora = None
+    if (weights_required and override_cfg is not None
+            and OmegaConf.select(ckpt_cfg, "model.architecture.video_lora") is None):
+        new_lora = params.pop("video_lora", None)
     architecture = build_architecture(resolved_arch.registry_name, params)
 
     if weights_required:
@@ -286,6 +293,8 @@ def build_architecture_from_ckpt_dir(ckpt_dir: str, *, weights_required: bool, o
         # when logger output is drowned out; non-main ranks have print disabled.
         print(f"[{tag}] loading pretrained weights: {weights}", flush=True)
         architecture.load_checkpoint(weights)
+        if new_lora is not None:
+            architecture.enable_video_lora(new_lora)
         print(f"[{tag}] pretrained weights loaded OK", flush=True)
     return resolved_arch, architecture, ckpt_cfg
 

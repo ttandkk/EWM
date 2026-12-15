@@ -337,6 +337,24 @@ def compute_resume_position(global_step: int, batches_per_epoch: int, grad_accum
 # --- Retention / finalize (prune) ---
 
 
+def _prune_weight_checkpoints(output_dir: str, keep_last_k: int):
+    """Count completed weight files and expire each with its optional shard index."""
+    from pathlib import Path
+
+    if keep_last_k < 0:
+        raise ValueError("keep_last_k must be nonnegative")
+    weights = []
+    for path in Path(output_dir).glob("checkpoint_step_*.safetensors"):
+        match = re.fullmatch(r"checkpoint_step_(\d+)\.safetensors", path.name)
+        if match and path.is_file():
+            weights.append((int(match[1]), path))
+    weights.sort()
+    for _, path in weights[:max(0, len(weights) - keep_last_k)]:
+        path.unlink(missing_ok=True)
+        path.with_suffix(".safetensors.index.json").unlink(missing_ok=True)
+        logger.info("Removed old checkpoint: %s", path)
+
+
 def manage_checkpoints(output_dir: str, keep_last_k: int):
     """Keep only the most recent *keep_last_k* checkpoints.
 
@@ -346,13 +364,7 @@ def manage_checkpoints(output_dir: str, keep_last_k: int):
     """
     import shutil
 
-    files = _glob.glob(os.path.join(output_dir, "checkpoint_step_*"))
-    files.sort(key=lambda p: step_num(p, "checkpoint_step_"))
-    while len(files) > keep_last_k:
-        old = files.pop(0)
-        if os.path.isfile(old):
-            os.remove(old)
-            logger.info("Removed old checkpoint: %s", old)
+    _prune_weight_checkpoints(output_dir, keep_last_k)
 
     state_dirs = [p for p in _glob.glob(os.path.join(output_dir, "accel_state_step_*")) if os.path.isdir(p)]
     state_dirs.sort(key=lambda p: step_num(p, "accel_state_step_"))
@@ -381,10 +393,4 @@ def finalize_keep_weights_only(output_dir: str, keep_last_k: int = 1):
             except OSError as e:
                 logger.warning("Failed to remove accelerate state dir %s: %s", d, e)
 
-    files = _glob.glob(os.path.join(output_dir, "checkpoint_step_*.safetensors"))
-    files.sort(key=lambda p: step_num(p, "checkpoint_step_"))
-    num_to_remove = max(0, len(files) - keep_last_k)
-    for old in files[:num_to_remove]:
-        if os.path.isfile(old):
-            os.remove(old)
-            logger.info("Removed old checkpoint after training completion: %s", old)
+    _prune_weight_checkpoints(output_dir, keep_last_k)

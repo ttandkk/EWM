@@ -1,0 +1,22 @@
+defaults:
+  - train_openwam_alpha_piper
+  - _self_
+
+dataloader:
+  task_balanced: true
+
+training:
+  max_optimizer_steps: 80000
+  batch_size: 16
+  gradient_accumulation_steps: 1
+  dataset_num_workers: 1
+  initialize_model_on_cpu: true
+  save_steps: 20000
+  keep_last_k_ckpts: 3
+  save_full_states_for_resume: false
+  output_path: outputs/openwam_alpha_piper_balanced_80k
+
+project:
+  wandb:
+    project: openwam
+    run_name: piper-alpha-balanced-80k

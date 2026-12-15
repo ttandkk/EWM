@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import os
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Optional
 
@@ -198,6 +199,12 @@ def build_holder_from_components(
 
     holder = new_components(device=device, torch_dtype=torch.bfloat16)
 
+    # The Piper sharded export supplies every parameter. Keep ordinary buffers
+    # initialized and bind weights from the strict checkpoint load via assign=True.
+    piper_sharded = ckpt_dir and os.path.isfile(os.path.join(ckpt_dir, "piper_frozen_encoders.safetensors"))
+    if piper_sharded:
+        from accelerate import init_empty_weights
+
     for entry in components:
         if skip_native_vae and entry.get("attr") == "vae":
             continue
@@ -209,7 +216,7 @@ def build_holder_from_components(
             entry["attr"],
             list(kwargs.keys()),
         )
-        with torch.device(device):
+        with torch.device(device), (init_empty_weights(include_buffers=False) if piper_sharded else nullcontext()):
             model = cls(**kwargs)
         model.to(dtype=torch.bfloat16)
         setattr(holder, entry["attr"], model)

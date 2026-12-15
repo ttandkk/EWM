@@ -88,7 +88,7 @@ def load_from_checkpoint_dir(
     if not os.path.exists(config_path):
         raise FileNotFoundError(f"config.yaml not found in {ckpt_dir}")
     cfg = (OmegaConf.load(config_path) if config_override is None else
-           OmegaConf.create(OmegaConf.to_container(config_override, resolve=True)))
+           OmegaConf.create(OmegaConf.to_container(config_override, resolve=False)))
 
     # 2. Resolve checkpoint file
     if ckpt_name is not None:

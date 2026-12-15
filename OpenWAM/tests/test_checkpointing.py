@@ -118,6 +118,27 @@ def test_finalize_default_keeps_only_final_weight(tmp_path):
 # --- manage_checkpoints: weights + accel_state pruned in lockstep ---
 
 
+@pytest.mark.parametrize("prune", [manage_checkpoints, finalize_keep_weights_only])
+def test_retention_counts_steps_and_preserves_shared_shard(tmp_path, prune):
+    shared = tmp_path / "piper_frozen_encoders.safetensors"
+    shared.write_bytes(b"frozen")
+    for step in (9000, 20000, 30000):
+        weight = tmp_path / f"checkpoint_step_{step}.safetensors"
+        weight.touch()
+        weight.with_suffix(".safetensors.index.json").touch()
+    pending = tmp_path / "checkpoint_step_40000.partial"
+    pending.touch()
+    prune(str(tmp_path), keep_last_k=2)
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "checkpoint_step_20000.safetensors",
+        "checkpoint_step_20000.safetensors.index.json",
+        "checkpoint_step_30000.safetensors",
+        "checkpoint_step_30000.safetensors.index.json",
+        pending.name,
+        shared.name,
+    ]
+
+
 def test_manage_checkpoints_prunes_accel_state_in_lockstep(tmp_path):
     for s in (100, 200, 300):
         (tmp_path / f"checkpoint_step_{s}.safetensors").write_text("x")

@@ -362,6 +362,8 @@ class JointInferenceEngine(BaseInferenceEngine):
                 "cfg_merge": self._cfg_merge,
             }
         )
+        if conditions.get("return_video_latents"):
+            generate_kwargs["return_video_latents"] = True
         result = self.architecture.generate(**generate_kwargs)
 
         # Attach optimization stats if profiling

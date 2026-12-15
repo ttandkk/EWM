@@ -109,7 +109,18 @@ class PiperRGBDataset(BaseDataset):
         raw_action[:, :6] = 0
         raw_action[:valid] = actions[start:start + valid]
         offsets = np.arange(0, self.num_frames, self.video_stride) + start
-        indices = np.minimum(offsets, n - 1).tolist()
+        prompt = prompts[int(task_ids[start])]
+        visual = self.visual_fields(directory, info, fields, offsets, n, prompt)
+        return {**visual,
+                **self.encode_controls(raw_action, states[start:start + 1], valid),
+                "video_mask": torch.from_numpy(offsets < n), "prompt": prompt}
+
+    def visual_fields(self, directory, info, fields, offsets, length, prompt):
+        video = self.read_video(directory, info, fields, offsets, length)
+        return {"video": video, "first_frame_image": [video[0]], "vace_video": None}
+
+    def read_video(self, directory, info, fields, offsets, length):
+        indices = np.minimum(offsets, length - 1).tolist()
         views = [decode_video_frames(str(directory / info["video_path"].format(
                     **fields, video_key=camera)), indices, self.height, self.width // 2)
                  for camera in ("observation.images.cam0", "observation.images.cam_wrist")]
@@ -119,12 +130,13 @@ class PiperRGBDataset(BaseDataset):
             canvas.paste(left, (0, 0))
             canvas.paste(right, (self.width // 2, 0))
             video.append(canvas)
-        return {"video": video, "first_frame_image": [video[0]], "vace_video": None,
-                "action": torch.from_numpy(self.normalize(raw_action, "action")),
+        return video
+
+    def encode_controls(self, raw_action, state, valid):
+        return {"action": torch.from_numpy(self.normalize(raw_action, "action")),
                 "action_mask": torch.from_numpy(np.repeat((np.arange(self.horizon) < valid)[:, None], 7, axis=1)),
-                "proprio": torch.from_numpy(self.normalize(states[start:start + 1], "observation.state")),
-                "proprio_mask": torch.ones((1, 8), dtype=torch.bool),
-                "video_mask": torch.from_numpy(offsets < n), "prompt": prompts[int(task_ids[start])]}
+                "proprio": torch.from_numpy(self.normalize(state, "observation.state")),
+                "proprio_mask": torch.ones((1, 8), dtype=torch.bool)}
 
     @classmethod
     def from_config(cls, config, split="train"):

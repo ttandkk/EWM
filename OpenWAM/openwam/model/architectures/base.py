@@ -672,6 +672,9 @@ class BaseWAMArchitecture(ABC, nn.Module):
 
         if state_dict is None:
             state_dict = self.state_dict()
+        if getattr(self, "_piper_frozen_weights", None):
+            from openwam.dataloader.piper_alpha_cache import restore_frozen_weights
+            state_dict = restore_frozen_weights(state_dict, self._piper_frozen_weights)
         state_dict = _exclude_vlm_from_state_dict(state_dict)
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         save_file(state_dict, path)
@@ -696,6 +699,23 @@ class BaseWAMArchitecture(ABC, nn.Module):
         from safetensors.torch import load_file
 
         state_dict = load_file(path)
+        index_path = os.fspath(path) + ".index.json"
+        if os.path.isfile(index_path):
+            import json
+            from pathlib import Path
+
+            main = Path(path)
+            mapping = json.loads(Path(index_path).read_text())["weight_map"]
+            for shard in [main.name, *sorted(set(mapping.values()) - {main.name})]:
+                if Path(shard).name != shard:
+                    raise ValueError(f"Invalid checkpoint shard name: {shard}")
+                group = state_dict if shard == main.name else load_file(main.parent / shard)
+                if {k for k, v in mapping.items() if v == shard} != set(group):
+                    raise ValueError(f"Checkpoint shard keys disagree with index: {shard}")
+                if shard != main.name:
+                    state_dict.update(group)
+            if set(state_dict) != set(mapping):
+                raise ValueError("Checkpoint keys disagree with shard index")
         has_vlm = getattr(self, "vlm_backbone", None) is not None
         has_meta = any(p.device.type == "meta" for p in self.parameters())
         missing, unexpected = self.load_state_dict(state_dict, strict=False, assign=has_meta)
@@ -887,7 +907,10 @@ class BaseWAMArchitecture(ABC, nn.Module):
 
         if not hasattr(self, "_pipeline_transform_instance"):
             self._pipeline_transform_instance = FirstFrameConditioningTransform()
-        samples = [self._pipeline_transform_instance.apply(s) for s in batch]
+        cached = "piper_alpha_encodings" in batch[0]
+        if any(("piper_alpha_encodings" in s) != cached for s in batch):
+            raise ValueError("Mixed cached and raw OpenWAM samples")
+        samples = batch if cached else [self._pipeline_transform_instance.apply(s) for s in batch]
 
         _dtype = self.dtype
         _device = self.device
@@ -903,7 +926,8 @@ class BaseWAMArchitecture(ABC, nn.Module):
         all_video_masks: list = []
 
         for sample in samples:
-            all_frames.append(sample["video"])
+            if not cached:
+                all_frames.append(sample["video"])
             all_prompts.append(sample["prompt"])
             all_vace_videos.append(sample.get("vace_video"))
             all_ref_images.append(sample.get("first_frame_image"))
@@ -963,12 +987,16 @@ class BaseWAMArchitecture(ABC, nn.Module):
         if any(ref_flags) and not all(ref_flags):
             raise ValueError("Mixed reference images in batch: all samples must be consistent.")
 
-        preprocessed = self.preprocess(
-            frames=all_frames,
-            text=all_prompts,
-            vace_videos=all_vace_videos,
-            ref_images=all_ref_images if ref_flags[0] else None,
-        )
+        if cached:
+            from openwam.dataloader.piper_alpha_cache import cached_inputs
+            preprocessed = cached_inputs(samples, dtype=_dtype, device=_device)
+        else:
+            preprocessed = self.preprocess(
+                frames=all_frames,
+                text=all_prompts,
+                vace_videos=all_vace_videos,
+                ref_images=all_ref_images if ref_flags[0] else None,
+            )
 
         action_data = torch.cat(all_actions, dim=0) if all_actions[0] is not None else None
 
@@ -1381,6 +1409,7 @@ class BaseWAMArchitecture(ABC, nn.Module):
         tile_stride: tuple = None,
         dit_cache=None,
         decode_video: bool = True,
+        return_video_latents: bool = False,
         profile: bool = False,
         vace_cache: Optional[dict] = None,
         prompt_embed_cache: Optional[dict] = None,
@@ -1604,7 +1633,10 @@ class BaseWAMArchitecture(ABC, nn.Module):
         if normalizer is not None:
             actions = normalizer.unnormalize(actions)
 
-        return {"video": video_frames, "actions": actions}
+        result = {"video": video_frames, "actions": actions}
+        if return_video_latents:
+            result["video_latents"] = inputs_shared["latents"]
+        return result
 
     # --- §15: Classifier-Free Guidance helpers (inference-time) ---
 
