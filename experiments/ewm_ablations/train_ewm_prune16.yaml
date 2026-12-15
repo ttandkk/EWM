@@ -1,0 +1,34 @@
+defaults:
+  - train_ewm_eight
+  - _self_
+
+model:
+  event_patch_size: 4
+  event_spatial_compression: 32
+  event_token_keep: 16
+  event_token_router: causal_motion_v1
+  codec_batch_size: 32
+
+dataloader:
+  type: ewm_piper_multitask_pruned
+  compact_events: true
+  current_dino_cache_root: ${dataloader.cache_root}/current_dino_fixed32
+  lean_vae_cache_root: ${dataloader.cache_root}/lean_windows_stride2_b32
+  lean_vae_path: ${model.event_vae_path}
+
+training:
+  output_path: outputs/ewm_sp4_prune16
+  init_policy_checkpoint: null
+  max_steps: 80000
+  lr_schedule_steps: 80000
+  batch_size: 32
+  gradient_accumulation_steps: 1
+  # Formal training uses two RTX 6000 Ada GPUs and compiled DiT forward/backward.
+  compile_core: true
+  keep_last_k_resume_states: 1
+  keep_last_k_policy_checkpoints: 4
+
+project:
+  wandb:
+    project: null
+    run_name: ewm-sp4-prune16-causal-motion-v1

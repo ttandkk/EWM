@@ -1,0 +1,18 @@
+defaults:
+  - train_ewm_prune16
+  - _self_
+
+model:
+  training_mode: current_event_action
+  event_token_keep: null
+  event_token_router: null
+
+dataloader:
+  type: ewm_piper_multitask_current_event_action
+
+training:
+  output_path: outputs/ewm_sp4_current_event_action
+
+project:
+  wandb:
+    run_name: ewm-current-event-action-sp4-80k

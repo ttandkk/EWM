@@ -1,0 +1,2437 @@
+diff --git a/OpenWAM/openwam/dataloader/current_event_action.py b/OpenWAM/openwam/dataloader/current_event_action.py
+new file mode 100644
+index 0000000..bb37081
+--- /dev/null
++++ b/OpenWAM/openwam/dataloader/current_event_action.py
+@@ -0,0 +1,44 @@
++"""RGB/DINO + state + current causal VAE slice -> actions; no future visual reads."""
++from pathlib import Path
++import numpy as np
++import torch
++from .ewm_piper_action_multitask import PiperMultiTaskActionDataset
++from .lean_window_cache import LeanWindowCache
++from .utils import get_cfg
++
++
++class CurrentLatentCache(LeanWindowCache):
++    def observed(self, row, anchor):
++        ep = int(row['episode_index'])
++        if not 0 <= anchor < int(row['length']):
++            raise IndexError(anchor)
++        if ep not in self.maps:
++            self.maps[ep] = np.load(self.files[ep], mmap_mode='r', allow_pickle=False)
++        # Causal VAE time zero. Slice BEFORE copying: future latent slices never
++        # enter a worker sample, device batch, loss, or the model's input.
++        return torch.from_numpy(self.maps[ep][anchor, 0].copy()).view(torch.bfloat16)
++
++
++class CurrentEventActionDataset(PiperMultiTaskActionDataset):
++    def __init__(self, config, split='train'):
++        super().__init__(config, split)
++        if get_cfg(config, 'event_camera_mode') != 'dual':
++            raise ValueError('current-event SP4 ablation requires dual events')
++        self.voxel_bins = 1
++        self.event_camera_mode = 'dual'
++        cache = get_cfg(config, 'lean_vae_cache_root')
++        if not cache or not get_cfg(config, 'current_dino_cache_root'):
++            raise ValueError('current-event training requires verified DINO and VAE caches')
++        self.latent_caches = [CurrentLatentCache(child, Path(cache)/f'piper_{task}',
++                             get_cfg(config, 'lean_vae_path')) for task,child in zip(self.tasks,self.datasets)]
++
++    def __getitem__(self, index):
++        task, window = index
++        child = self.datasets[task]
++        sample = child[window]
++        ep = int(np.searchsorted(child._cumulative, window, side='right')-1)
++        row = child.episodes.iloc[ep]
++        anchor = child.first_anchor + int(window-child._cumulative[ep])*child.window_stride
++        sample['cached_observed_latent'] = self.latent_caches[task].observed(row, anchor)
++        sample['task_name'] = self.tasks[task]
++        return sample
+diff --git a/OpenWAM/openwam/dataloader/ewm_dataset.py b/OpenWAM/openwam/dataloader/ewm_dataset.py
+index 959ebe8..3148d09 100644
+--- a/OpenWAM/openwam/dataloader/ewm_dataset.py
++++ b/OpenWAM/openwam/dataloader/ewm_dataset.py
+@@ -374,9 +374,14 @@ class EWMDataset(BaseDataset):
+             sample["future_valid_mask"] = torch.from_numpy(future_valid)
+             sample["action"][~sample["action_valid_mask"]] = 0
+         if self.direct_event_frames:
+-            frames = self._direct_event_frames(path, start + np.concatenate(([0], future - k)))
+-            sample["obs_voxel"] = frames[0]
+-            sample["future_voxel"] = frames[1:]
++            latent_cache = getattr(self, 'lean_vae_cache', None)
++            if latent_cache is not None:
++                sample['obs_voxel'] = self._direct_event_frames(path, [start])[0]
++                sample.update(latent_cache.window(row, k))
++            else:
++                frames = self._direct_event_frames(path, start + np.concatenate(([0], future - k)))
++                sample["obs_voxel"] = frames[0]
++                sample["future_voxel"] = frames[1:]
+         elif self.gpu_voxelization:
+             sample["event_sparse_frames"] = self._sparse_event_frames(
+                 episode_index, int(row["length"]), np.concatenate(([k], future))
+diff --git a/OpenWAM/openwam/dataloader/ewm_pruning_history.py b/OpenWAM/openwam/dataloader/ewm_pruning_history.py
+new file mode 100644
+index 0000000..c4ad93d
+--- /dev/null
++++ b/OpenWAM/openwam/dataloader/ewm_pruning_history.py
+@@ -0,0 +1,39 @@
++"""The original training sample plus one causal event frame for routing only."""
++import numpy as np
++import torch
++from .ewm_dataset import EWMDataset
++from .ewm_piper_multitask import PiperMultiTaskDataset
++
++
++class HistoryEWMDataset(EWMDataset):
++    history_steps = 4
++
++    def __getitem__(self, index):
++        sample = super().__getitem__(index)
++        ep = int(np.searchsorted(self._cumulative, index, side='right') - 1)
++        row = self.episodes.iloc[ep]
++        current = self.first_anchor + int(index - self._cumulative[ep]) * self.window_stride
++        previous = max(0, current - self.history_steps)
++        if not self.direct_event_frames or self.observation_row_offset != 0:
++            raise ValueError('pruning v1 requires aligned direct event-frame exports')
++        path = self.dataset_dir / self.data_path.format(
++            chunk_index=int(row['data/chunk_index']), file_index=int(row['data/file_index']))
++        sample['pruning_prev_voxel'] = self._direct_event_frames(
++            path, [int(row['_data_offset']) + previous])[0]
++        sample['pruning_history_steps'] = torch.tensor(current - previous, dtype=torch.long)
++        return sample
++
++
++class HistoryPiperMultiTaskDataset(PiperMultiTaskDataset):
++    dataset_class = HistoryEWMDataset
++
++    def __init__(self, config, split='train'):
++        super().__init__(config, split)
++        from pathlib import Path
++        from .utils import get_cfg
++        from .lean_window_cache import LeanWindowCache
++        cache = get_cfg(config, 'lean_vae_cache_root', None)
++        if cache:
++            vae_path = get_cfg(config, 'lean_vae_path')
++            for task, child in zip(self.tasks, self.datasets):
++                child.lean_vae_cache = LeanWindowCache(child, Path(cache)/f'piper_{task}', vae_path)
+diff --git a/OpenWAM/openwam/dataloader/lean_window_cache.py b/OpenWAM/openwam/dataloader/lean_window_cache.py
+new file mode 100644
+index 0000000..4b9097a
+--- /dev/null
++++ b/OpenWAM/openwam/dataloader/lean_window_cache.py
+@@ -0,0 +1,97 @@
++"""Frozen LeanVAE cache indexed by episode and training anchor, not video time.
++
++Joint causal video encoding restarts at each anchor exactly as online training.
++Keep all spatial latent cells; trainable SP4 embeddings and routing are online.
++"""
++from functools import lru_cache
++from pathlib import Path
++import hashlib
++import json
++import numpy as np
++import torch
++
++
++def digest(path):
++    result = hashlib.sha256()
++    with Path(path).open('rb') as handle:
++        for chunk in iter(lambda: handle.read(4 * 1024 * 1024), b''):
++            result.update(chunk)
++    return result.hexdigest()
++
++
++@lru_cache(maxsize=8)
++def _weight_digest(path, size, mtime):
++    return digest(path)
++
++
++def weight_digest(path):
++    path = Path(path).resolve()
++    if path.is_dir():
++        path = path/'LeanVAE-dim16.ckpt'
++    stat = path.stat()
++    return _weight_digest(str(path), stat.st_size, stat.st_mtime_ns)
++
++
++def window_source(dataset, row):
++    path = dataset.dataset_dir/dataset.data_path.format(
++        chunk_index=int(row['data/chunk_index']), file_index=int(row['data/file_index']))
++    stat = path.stat()
++    return {'path':str(path.resolve()), 'bytes':stat.st_size, 'mtime_ns':stat.st_mtime_ns,
++            'data_offset':int(row['_data_offset']), 'length':int(row['length'])}
++
++
++def cache_spec(dataset, vae_path):
++    return dict(format='ewm_lean_window_bf16_v1', dtype='bfloat16_uint16_bits',
++        shape_per_anchor=[4,2,16,32,32], event_horizon=24, event_temporal_downsample=2,
++        event_temporal_compression=4, cameras=list(dataset.event_cameras),
++        source_frame_offsets=list(range(0,25,2)), padding='repeat_last_observation_then_mask_partial_latent_groups',
++        encoder_batch_videos=32, encoding_batch_anchors=16,
++        voxel_normalization=dataset.normalizer.metadata['voxel'], vae_sha256=weight_digest(vae_path))
++
++
++def event_window_inputs(dataset, row, anchors):
++    """Direct cached event frames in online encoder order, including tail padding."""
++    anchors = np.asarray(anchors, dtype=np.int64)
++    length = int(row['length'])
++    if anchors.ndim != 1 or not len(anchors) or np.any(anchors < 0) or np.any(anchors >= length):
++        raise ValueError('anchors must stay inside one episode')
++    indices = np.minimum(anchors[:,None] + np.arange(0,25,2)[None], length-1)
++    path = dataset.dataset_dir/dataset.data_path.format(
++        chunk_index=int(row['data/chunk_index']), file_index=int(row['data/file_index']))
++    frames = dataset._direct_event_frames(path, (indices + int(row['_data_offset'])).ravel())
++    frames = frames.reshape(len(anchors),13,2,2,256,256)
++    return frames.float().clamp(0,15)/15 if frames.dtype == torch.uint8 else frames.float()
++
++
++class LeanWindowCache:
++    def __init__(self, dataset, directory, vae_path):
++        if (not dataset.direct_event_frames or dataset.voxel_bins != 1 or
++                dataset.event_camera_mode != 'dual' or not dataset.pad_tail or
++                dataset.chunk_size != 24 or dataset.future_horizon != 24 or dataset.first_anchor != 0):
++            raise ValueError('Lean window cache v1 requires dual aligned K24/pad-tail training')
++        self.directory = Path(directory).resolve()
++        self.manifest = json.loads((self.directory/'manifest.json').read_text())
++        if self.manifest['spec'] != cache_spec(dataset, vae_path):
++            raise ValueError('stale/incompatible LeanVAE cache specification or weights')
++        self.files, self.maps = {}, {}
++        for _, row in dataset.episodes.iterrows():
++            ep, length = int(row['episode_index']), int(row['length'])
++            entry = self.manifest['episodes'].get(str(ep))
++            if entry is None or not entry.get('verified') or entry['source'] != window_source(dataset,row):
++                raise ValueError('missing/stale LeanVAE episode receipt')
++            path = (self.directory/entry['file']).resolve()
++            if not path.is_relative_to(self.directory):
++                raise ValueError('LeanVAE cache must stay within its directory')
++            values = np.load(path, mmap_mode='r', allow_pickle=False)
++            if values.dtype != np.uint16 or values.shape != (length,4,2,16,32,32):
++                raise ValueError('invalid LeanVAE cache shape/dtype')
++            self.files[ep] = path
++
++    def window(self, row, anchor):
++        ep = int(row['episode_index'])
++        if not 0 <= anchor < int(row['length']):
++            raise IndexError(anchor)
++        if ep not in self.maps:
++            self.maps[ep] = np.load(self.files[ep], mmap_mode='r', allow_pickle=False)
++        values = torch.from_numpy(self.maps[ep][anchor].copy()).view(torch.bfloat16)
++        return {'cached_observed_latent':values[0], 'cached_future_latent':values[1:]}
+diff --git a/OpenWAM/openwam/dataloader/registry.py b/OpenWAM/openwam/dataloader/registry.py
+index a7ec667..cceb633 100644
+--- a/OpenWAM/openwam/dataloader/registry.py
++++ b/OpenWAM/openwam/dataloader/registry.py
+@@ -88,6 +88,7 @@ def _register_builtins():
+     from openwam.dataloader.ewm_action_only import PiperActionOnlyDataset
+     from openwam.dataloader.ewm_piper_action_multitask import PiperMultiTaskActionDataset
+     from openwam.dataloader.ewm_piper_multitask import PiperMultiTaskDataset
++    from openwam.dataloader.ewm_pruning_history import HistoryPiperMultiTaskDataset
+     from openwam.dataloader.ewm_piper_rgb_multitask import PiperMultiTaskRGBActionDataset
+     from openwam.dataloader.robocasa365 import MultiTaskRoboCasa365Dataset
+     from openwam.dataloader.robocasa_gr1 import MultiRoboCasaGR1Dataset
+@@ -117,8 +118,11 @@ def _register_builtins():
+     register_dataset("ewm_mixed_event_only")(EWMMixedEventOnlyDataset)
+     register_dataset("ewm_piper_rgb_action")(PiperRGBActionDataset)
+     register_dataset("ewm_piper_action_only")(PiperActionOnlyDataset)
++    from openwam.dataloader.current_event_action import CurrentEventActionDataset
++    register_dataset("ewm_piper_multitask_current_event_action")(CurrentEventActionDataset)
+     register_dataset("ewm_piper_multitask_action_only")(PiperMultiTaskActionDataset)
+     register_dataset("ewm_piper_multitask")(PiperMultiTaskDataset)
++    register_dataset("ewm_piper_multitask_pruned")(HistoryPiperMultiTaskDataset)
+     register_dataset("ewm_piper_multitask_rgb_action")(PiperMultiTaskRGBActionDataset)
+
+
+diff --git a/OpenWAM/openwam/model/architectures/current_event_action.py b/OpenWAM/openwam/model/architectures/current_event_action.py
+new file mode 100644
+index 0000000..a358fb4
+--- /dev/null
++++ b/OpenWAM/openwam/model/architectures/current_event_action.py
+@@ -0,0 +1,95 @@
++"""Current event is a clean condition; only future actions undergo flow matching."""
++import time
++import torch
++from .temporal_supervision import temporal_mask, expand_time, masked_mean
++
++
++def current_latent(model, batch):
++    forbidden = {'future_voxel', 'future_rgb', 'cached_future_latent', 'future_valid_mask'} & batch.keys()
++    if forbidden:
++        raise ValueError(f'current-event ablation forbids future visual inputs: {sorted(forbidden)}')
++    if 'cached_observed_latent' in batch:
++        observed = batch['cached_observed_latent']
++        if observed.ndim != 5 or observed.shape[1:3] != (model.num_event_cameras, model.latent_channels):
++            raise ValueError('invalid cached current latent')
++        return observed
++    if 'obs_voxel' not in batch:
++        raise ValueError('current-event ablation requires obs_voxel or cached_observed_latent')
++    normalized = model._normalize_event_counts({'obs_voxel':batch['obs_voxel']})['obs_voxel']
++    with torch.no_grad():
++        return model.event_codec.encode(normalized[:, None])[:, 0]
++
++
++def current_event_loss(model, batch, *, context, t, event_noise, action_noise, diagnostics, profile_timing):
++    from .ewm import rectified_action_flow_inputs
++    if event_noise is not None:
++        raise ValueError('current-event ablation has no future event noise')
++    timings = {} if profile_timing else None
++    def now():
++        if batch['action'].is_cuda:
++            torch.cuda.synchronize(batch['action'].device)
++        return time.perf_counter()
++    clock = now() if profile_timing else 0
++    def mark(name):
++        nonlocal clock
++        if timings is not None:
++            end = now(); timings[name] = end-clock; clock = end
++    target = batch['action']
++    valid = temporal_mask(batch, 'action_valid_mask', target)
++    if valid is not None:
++        target = torch.where(expand_time(valid, target), target, 0)
++    observed = current_latent(model, batch)
++    mark('vae_encode')
++    noisy, velocity_target, t = rectified_action_flow_inputs(target, t=t, action_noise=action_noise)
++    mark('flow_prepare')
++    encoded_context = model._context(batch, context)
++    mark('context_encode')
++    event_velocity, velocity = model.predict_velocity(observed, batch['proprio'], None, noisy, t, encoded_context)
++    if event_velocity is not None:
++        raise RuntimeError('current-event model produced a future event velocity')
++    mark('dit_forward')
++    weights = expand_time(valid, velocity) if valid is not None else None
++    loss = masked_mean((velocity.float()-velocity_target.float()).square(), weights)
++    result = {'loss':loss, 'loss_action':loss}
++    if diagnostics:
++        with torch.no_grad():
++            x0 = noisy.float()-t[:,None,None].float()*velocity.float()
++            result['action_x0_mse'] = masked_mean((x0-target.float()).square(), weights)
++            result['action_x0_mae'] = masked_mean((x0-target.float()).abs(), weights)
++    mark('loss_and_diagnostics')
++    if timings is not None:
++        result['_profile'] = timings
++    return result
++
++
++@torch.no_grad()
++def sample_current_event_actions(model, batch, *, horizon, normalizer, num_steps, context, generator, cache_context_kv):
++    from openwam.model.video_backbone.cosmos_predict25.scheduler import CosmosFlowSchedulerAdapter
++    if horizon <= 0 or num_steps <= 0 or normalizer is None:
++        raise ValueError('action sampling requires positive horizons/steps and a normalizer')
++    was_training = model.training
++    model.eval()
++    try:
++        observed = current_latent(model, batch)
++        if getattr(model, '_inference_bf16_weights', False) and (
++                not torch.is_autocast_enabled(observed.device.type) or
++                torch.get_autocast_dtype(observed.device.type) != torch.bfloat16):
++            raise ValueError('cached BF16 inference requires BF16 autocast')
++        predict = getattr(model, '_inference_velocity', None) or model.predict_velocity
++        if getattr(model, '_inference_velocity', None) is not None and observed.is_cuda:
++            torch.compiler.cudagraph_mark_step_begin()
++        ctx = model._context(batch, context)
++        kv = model.prepare_context_kv(ctx) if cache_context_kv else None
++        action = torch.randn((observed.shape[0], horizon, 7), device=observed.device,
++                             dtype=torch.float32, generator=generator)
++        scheduler = CosmosFlowSchedulerAdapter(shift_video=1.0)
++        scheduler.set_timesteps(num_steps)
++        for sigma, timestep in zip(scheduler.sigmas, scheduler.timesteps):
++            _, velocity = predict(observed, batch['proprio'], None, action, sigma.to(action).expand(action.shape[0]),
++                                  ctx, context_kv=kv)
++            action = scheduler.step(velocity, timestep, action)
++        action = action.clamp(-1, 1)
++        return {'action':normalizer.denormalize_action(action), 'action_normalized':action}
++    finally:
++        if was_training:
++            model.train(True)
+diff --git a/OpenWAM/openwam/model/architectures/event_token_routing.py b/OpenWAM/openwam/model/architectures/event_token_routing.py
+new file mode 100644
+index 0000000..618d36c
+--- /dev/null
++++ b/OpenWAM/openwam/model/architectures/event_token_routing.py
+@@ -0,0 +1,118 @@
++"""Causal, parameter-free routing on the original SP4 grid.
++
++Only the current and a past event frame enter the selector. Future labels and
++diffusion noise are deliberately absent from its API. Local block matching is
++a motion heuristic, not ground-truth optical flow. No current-feature filling.
++"""
++import torch
++from torch import nn
++import torch.nn.functional as F
++
++
++def latent_selection_mask(indices, height, width, patch_size, dtype):
++    b, times, cameras, keep = indices.shape
++    gh, gw = height // patch_size, width // patch_size
++    mask = torch.zeros(b, times, cameras, gh * gw, device=indices.device, dtype=dtype)
++    mask.scatter_(-1, indices, 1)
++    return mask.reshape(b, times, cameras, 1, gh, gw).repeat_interleave(
++        patch_size, -2).repeat_interleave(patch_size, -1)
++
++
++def select_latent_patches(latent, indices, patch_size):
++    b, times, cameras, channels, height, width = latent.shape
++    gh, gw = height // patch_size, width // patch_size
++    patches = latent.reshape(b, times, cameras, channels, gh, patch_size, gw, patch_size)
++    patches = patches.permute(0, 1, 2, 4, 6, 3, 5, 7).reshape(b, times, cameras, gh * gw, -1)
++    return patches.gather(3, indices[..., None].expand(-1, -1, -1, -1, patches.shape[-1]))
++
++
++class CausalEventRouter(nn.Module):
++    def __init__(self, keep, image_patch=32, mode='causal_motion_v1'):
++        super().__init__()
++        if type(keep) is not int or keep <= 0 or image_patch % 4:
++            raise ValueError('routing requires a positive integer budget and image patch divisible by four')
++        if mode not in ('causal_motion_v1', 'current_topk'):
++            raise ValueError('unknown event routing mode')
++        self.keep, self.image_patch, self.mode = keep, image_patch, mode
++
++    @staticmethod
++    def _counts(voxel):
++        # Both polarities add; no signed cancellation. Float input is [0,1].
++        return (voxel.float().clamp(0, 15) / 15 if voxel.dtype == torch.uint8 else voxel.float()).sum(-3)
++
++    @torch.no_grad()
++    def forward(self, current, previous, history_steps, future_times):
++        if current.ndim != 5 or current.shape[2] != 2 or previous.shape != current.shape:
++            raise ValueError('router expects current/previous [B,camera,OFF_ON,H,W]')
++        b, cameras, _, height, width = current.shape
++        p = self.image_patch
++        if height % p or width % p:
++            raise ValueError('event image must divide by the original SP4 image footprint')
++        gh, gw = height // p, width // p
++        if self.keep > gh * gw or history_steps.shape != (b,):
++            raise ValueError('invalid token budget or per-sample history interval')
++        if (history_steps < 0).any():
++            raise ValueError('history must not read future observations')
++        # 4px event-count cells for local displacement matching, independent of VAE.
++        current_map = F.avg_pool2d(self._counts(current).reshape(b * cameras, 1, height, width), 4)
++        previous_map = F.avg_pool2d(self._counts(previous).reshape(b * cameras, 1, height, width), 4)
++        block = p // 4
++        score = F.avg_pool2d(current_map, block).flatten(1)
++        n = gh * gw
++        # Spatially distributed tie priority. On empty observations this gives
++        # deterministic coverage instead of selecting only the upper-left rows.
++        yy, xx = torch.meshgrid(torch.arange(gh, device=current.device),
++                                torch.arange(gw, device=current.device), indexing='ij')
++        priority = ((yy % 2) * 2 + xx % 2).flatten() * n + torch.arange(n, device=current.device)
++        order = priority.argsort(stable=True)
++
++        def choose(values):
++            picked = values[:, order].argsort(dim=-1, descending=True, stable=True)[:, :self.keep]
++            return order[picked].sort(dim=-1).values.reshape(b, cameras, self.keep)
++
++        selections = [choose(score)]
++        if self.mode == 'current_topk':
++            return torch.stack(selections * (1 + len(future_times)), dim=1)
++        # Match each current spatial block to previous-frame blocks shifted by
++        # up to eight image pixels. Zero displacement wins exact ties.
++        shifts = sorted([(dy, dx) for dy in range(-2, 3) for dx in range(-2, 3)],
++                        key=lambda d: (abs(d[0]) + abs(d[1]), d[0], d[1]))
++        prev_padded = F.pad(previous_map, (2, 2, 2, 2))
++        ch, cw = current_map.shape[-2:]
++        norms = F.avg_pool2d(current_map.square(), block)
++        correlations = []
++        for dy, dx in shifts:
++            # current(y,x) compared with previous(y-dy,x-dx)
++            old = prev_padded[:, :, 2-dy:2-dy+ch, 2-dx:2-dx+cw]
++            dot = F.avg_pool2d(current_map * old, block)
++            denom = (norms * F.avg_pool2d(old.square(), block)).sqrt().clamp_min(1e-8)
++            correlations.append((dot / denom).flatten(1))
++        correlations = torch.stack(correlations, -1)
++        best, shift_id = correlations.max(-1)
++        shift_tensor = score.new_tensor(shifts)
++        displacement = shift_tensor[shift_id] * (4.0 / p)  # SP4 grid cells / history interval
++        dt = history_steps.float().repeat_interleave(cameras)[:, None, None]
++        # Low-confidence motion and absent history fall back to zero velocity.
++        valid = (best >= .25) & (score > 0) & (dt[..., 0] > 0)
++        velocity = torch.where(valid[..., None], displacement / dt.clamp_min(1), 0)
++        origin = torch.stack((yy.flatten(), xx.flatten()), -1).to(score)[None]
++        for future_time in future_times:
++            position = origin + velocity * future_time
++            lower = position.floor()
++            fraction = position - lower
++            advected = torch.zeros_like(score)
++            for oy, ox in ((0, 0), (0, 1), (1, 0), (1, 1)):
++                y, x = lower[..., 0].long() + oy, lower[..., 1].long() + ox
++                weight = (fraction[..., 0] if oy else 1-fraction[..., 0]) * (
++                    fraction[..., 1] if ox else 1-fraction[..., 1])
++                inside = (y >= 0) & (y < gh) & (x >= 0) & (x < gw)
++                index = y.clamp(0, gh-1) * gw + x.clamp(0, gw-1)
++                advected.scatter_add_(1, index, score * weight * inside)
++            # Retain some current support and a small uncertainty halo. All
++            # choices are made once per request, shared by all flow iterations.
++            halo = F.max_pool2d(advected.reshape(-1, 1, gh, gw), 3, 1, 1).flatten(1)
++            projected = .25 * score + .75 * advected + .10 * halo
++            # With no measured displacement, preserve the exact Top-K baseline.
++            moving = (velocity.abs().sum((-1, -2)) > 0)[:, None]
++            selections.append(choose(torch.where(moving, projected, score)))
++        return torch.stack(selections, dim=1)
+diff --git a/OpenWAM/openwam/model/architectures/ewm.py b/OpenWAM/openwam/model/architectures/ewm.py
+index 53bd5d8..581b3da 100644
+--- a/OpenWAM/openwam/model/architectures/ewm.py
++++ b/OpenWAM/openwam/model/architectures/ewm.py
+@@ -14,6 +14,7 @@ from openwam.model.architectures.temporal_supervision import (
+     temporal_mask, expand_time, masked_mean, pad_future_frames)
+ from openwam.model.architectures.temporal_sampling import TemporalSampling
+ from torch import Tensor, nn
++from .event_token_routing import CausalEventRouter, latent_selection_mask, select_latent_patches
+
+ from openwam.model.action_backbone.components import RMSNorm, TimestepEmbedding, TimestepModulation, sinusoidal_embedding_1d
+ from openwam.model.action_backbone.separate_action_dit import BridgeCrossAttention
+@@ -54,7 +55,9 @@ def multimodal_rope_frequencies(coordinates: Tensor, head_dim: int, *, dtype: to
+     tables = []
+     for axis, d in enumerate(dims):
+         frequency = 10000.0 ** (-torch.arange(0, d, 2, device=coordinates.device).float() / d)
+-        phase = coordinates[:, axis].float()[:, None] * frequency
++        phase = coordinates[..., axis].float()[..., None] * frequency
++        if coordinates.ndim == 3:
++            phase = phase[:, None]  # [B,1,N,d/2], broadcast across attention heads
+         tables.append((phase.cos().to(dtype), phase.sin().to(dtype)))
+     return tuple(tables)
+
+@@ -349,7 +352,8 @@ class EWMModel(nn.Module):
+                  voxel_bins=1, event_spatial_compression=32, event_patch_size=None, event_temporal_compression=4,
+                  event_temporal_downsample=1, event_horizon=None,
+                  event_camera_mode="wrist_only", diagnostic_occupancy_threshold=1/30,
+-                 diagnostic_samples=1, training_mode="joint"):
++                 diagnostic_samples=1, training_mode="joint",
++                 event_token_keep=None, event_token_router="causal_motion_v1"):
+         super().__init__()
+         if layers <= 0 or not 0 <= gradient_checkpointing_skip_first_blocks <= layers:
+             raise ValueError("invalid layers or gradient checkpointing skip count")
+@@ -364,15 +368,20 @@ class EWMModel(nn.Module):
+             # Older checkpoint configs recorded only the total spatial stride.
+             event_patch_size = event_spatial_compression // spatial_stride
+         if (voxel_bins != 1 or event_temporal_compression != temporal_stride or
+-                event_patch_size not in (2, 4, 8) or
++                event_patch_size not in (2, 4, 8, 16, 32) or
+                 event_spatial_compression != spatial_stride * event_patch_size):
+-            raise ValueError("EWM requires bins1, matching codec temporal stride and latent patch2/4/8 with matching total spatial stride; dense codecs were removed")
++            raise ValueError("EWM requires bins1, matching codec temporal stride and latent patch2/4/8/16/32 with matching total spatial stride; dense codecs were removed")
+         self.event_codec_impl = event_codec_impl
+-        if training_mode not in ("joint", "event_only", "rgb_action", "action_only"):
++        if training_mode not in ("joint", "event_only", "rgb_action", "action_only", "current_event_action"):
+             raise ValueError("training_mode must be 'joint', 'event_only', 'rgb_action', or 'action_only'")
+         if (training_mode == "rgb_action") != (event_codec_impl == "leanvae16_rgb_joint"):
+             raise ValueError("rgb_action mode requires the leanvae16_rgb_joint codec")
+         self.training_mode = training_mode
++        if event_token_keep is not None and training_mode != 'joint':
++            raise ValueError('sparse event v1 supports joint event/action training only')
++        self.event_token_keep = event_token_keep
++        self.event_router = (CausalEventRouter(event_token_keep, event_spatial_compression, event_token_router)
++                             if event_token_keep is not None else None)
+         self.latent_channels = channels
+         self.latent_patch_size = int(event_patch_size)
+         if event_camera_mode not in ("dual", "wrist_only", "global_only") or dino_injection_interval <= 0:
+@@ -426,6 +435,15 @@ class EWMModel(nn.Module):
+             for module in (self.state_mlp, self.action_mlp, self.action_head,
+                            *(block.action for block in self.blocks)):
+                 module.requires_grad_(False)
++        if training_mode == "current_event_action":
++            if self.event_token_keep is not None:
++                raise ValueError("current-event ablation uses dense current SP4 tokens")
++            self.event_head = None
++            # Last-layer event outputs cannot affect action loss. Freeze only
++            # those unused finish modules, keeping event K/V and earlier layers.
++            last = self.blocks[-1].event
++            for module in (last.out, last.context_norm, last.context, last.ffn):
++                module.requires_grad_(False)
+         self.context_encoder = context_encoder
+         self.gradient_checkpointing = gradient_checkpointing
+         self.gradient_checkpointing_skip_first_blocks = int(gradient_checkpointing_skip_first_blocks)
+@@ -556,8 +574,26 @@ class EWMModel(nn.Module):
+         self._inference_velocity = None
+         self._inference_bf16_weights = False
+
+-    def predict_velocity(self, obs_latent, proprio, event, action, t, context, context_kv=None):
+-        # Gaussian noise and predicted velocity live entirely in the selected codec latent space.
++    def routing_indices(self, batch, future_slices):
++        if self.event_router is None:
++            return None
++        if 'pruning_prev_voxel' not in batch or 'pruning_history_steps' not in batch:
++            raise ValueError('sparse policy requires causal previous event and history interval; reset with dt=0')
++        times = self.temporal_sampling.coordinates(torch.arange(
++            1, future_slices + 1, device=batch['obs_voxel'].device))
++        return self.event_router(batch['obs_voxel'], batch['pruning_prev_voxel'],
++                                 batch['pruning_history_steps'], times)
++
++    def predict_velocity(self, obs_latent, proprio, event, action, t, context, context_kv=None,
++                         token_indices=None):
++        # Current-event mode has no noisy future event stream.
++        current_event = self.training_mode == "current_event_action"
++        if current_event:
++            if event is not None:
++                raise ValueError("current-event policy cannot receive future latent/noise")
++            if obs_latent is None or obs_latent.ndim != 5:
++                raise ValueError("current-event policy requires current latent [B,camera,C,H,W]")
++            event = obs_latent[:, None][:, :0]
+         action_only = self.training_mode == "action_only"
+         if action_only:
+             if action is None or action.ndim != 3 or action.shape[1] <= 0 or action.shape[-1] != 7:
+@@ -570,15 +606,16 @@ class EWMModel(nn.Module):
+             raise ValueError("future latent must be [B,K,camera,latent_channels,h,w]")
+         if not action_only:
+             b, k, cameras, _, h, w = event.shape
+-            if k <= 0 or h % self.latent_patch_size or w % self.latent_patch_size:
++            if (k <= 0 and not current_event) or h % self.latent_patch_size or w % self.latent_patch_size:
+                 raise ValueError("invalid latent grid or horizon")
+             if self.training_mode != "event_only":
+                 if (action is None or action.ndim != 3 or action.shape[0] != b or
+                         action.shape[1] <= 0 or action.shape[2] != 7 or proprio is None or proprio.shape != (b, 8)):
+                     raise ValueError("invalid action or proprio shape")
+-                expected = self.event_prediction_horizon(action.shape[1])
+-                if k != self.temporal_sampling.future_slices(expected):
+-                    raise ValueError("future latent length differs from configured event horizon")
++                if not current_event:
++                    expected = self.event_prediction_horizon(action.shape[1])
++                    if k != self.temporal_sampling.future_slices(expected):
++                        raise ValueError("future latent length differs from configured event horizon")
+             if obs_latent.shape != (b, cameras, self.latent_channels, h, w) or t.shape != (b,):
+                 raise ValueError("observation latent or time shape mismatch")
+             gh, gw = h // self.latent_patch_size, w // self.latent_patch_size
+@@ -586,10 +623,19 @@ class EWMModel(nn.Module):
+             e = self.event_input(z.reshape(-1, self.latent_channels, h, w)).flatten(2).transpose(1, 2)
+             e = e.reshape(b, k + 1, cameras, gh * gw, -1)
+             e = (e + self.camera.to(e)[None, None, :, None]).flatten(1, 3)
+-            ec, _ = event_action_coordinates(k, gh, gw, num_cameras=cameras, device=event.device)
++            ec, _ = event_action_coordinates(max(k, 1), gh, gw, num_cameras=cameras, device=event.device)
++            if current_event:
++                ec = ec[:cameras * gh * gw]
+             if self.event_temporal_compression == 4:
+                 ec = ec.float()
+                 ec[:, 0] = self.temporal_sampling.coordinates(ec[:, 0])
++            if self.event_token_keep is not None:
++                if token_indices is None or token_indices.shape != (b, k + 1, cameras, self.event_token_keep):
++                    raise ValueError('sparse velocity requires indices [B,current+future,camera,keep]')
++                offsets = torch.arange((k + 1) * cameras, device=e.device).reshape(1, k + 1, cameras, 1) * (gh * gw)
++                flat_indices = (token_indices + offsets).flatten(1)
++                e = e.gather(1, flat_indices[..., None].expand(-1, -1, e.shape[-1]))
++                ec = ec[None].expand(b, -1, -1).gather(1, flat_indices[..., None].expand(-1, -1, 3))
+         a = (torch.cat((self.state_mlp(proprio)[:, None], self.action_mlp(action)), 1)
+              if self.training_mode != "event_only" else None)
+         ac = (event_action_coordinates(action.shape[1], 1, 1, num_cameras=1, device=action.device)[1]
+@@ -636,10 +682,20 @@ class EWMModel(nn.Module):
+                         *block_args, event_context_kv=event_context_kv,
+                         action_context_kv=action_context_kv, event_only=self.training_mode == "event_only", action_only=action_only)
+             e, a = block_result[:2]
+-        if action_only:
++        if action_only or current_event:
+             return None, self.action_head(a[:, 1:])
+-        future = e.reshape(b, k + 1, cameras, gh, gw, -1)[:, 1:]
+-        patches = self.event_head(future).reshape(b, k, cameras, gh, gw, self.latent_channels, self.latent_patch_size, self.latent_patch_size)
++        if token_indices is None:
++            future = e.reshape(b, k + 1, cameras, gh, gw, -1)[:, 1:]
++            patches = self.event_head(future)
++        else:
++            future = e.reshape(b, k + 1, cameras, self.event_token_keep, -1)[:, 1:]
++            selected = self.event_head(future)
++            # Dense latent carrier preserves the original scheduler API. Only
++            # retained tokens pass through DiT/head; zero velocity elsewhere is
++            # never decoded or supervised, and is not current-event filling.
++            patches = selected.new_zeros(b, k, cameras, gh * gw, selected.shape[-1])
++            patches = patches.scatter(3, token_indices[:, 1:, ..., None].expand_as(selected), selected)
++        patches = patches.reshape(b, k, cameras, gh, gw, self.latent_channels, self.latent_patch_size, self.latent_patch_size)
+         velocity = patches.permute(0, 1, 2, 5, 3, 6, 4, 7).reshape(b, k, cameras, self.latent_channels, h, w)
+         result = (velocity, self.action_head(a[:, 1:]) if a is not None else None)
+         return result
+@@ -655,6 +711,11 @@ class EWMModel(nn.Module):
+
+     def forward(self, batch, *, context=None, t=None, event_noise=None, action_noise=None, diagnostics=False,
+                 profile_timing=False):
++        if self.training_mode == "current_event_action":
++            from .current_event_action import current_event_loss
++            return current_event_loss(self, batch, context=context, t=t, event_noise=event_noise,
++                                      action_noise=action_noise, diagnostics=diagnostics,
++                                      profile_timing=profile_timing)
+         if self.training_mode in ("joint", "event_only"):
+             batch = self._normalize_event_counts(batch)
+         rgb_mode = self.training_mode == "rgb_action"
+@@ -702,18 +763,34 @@ class EWMModel(nn.Module):
+                 result["_profile"] = timings
+             return result
+
+-        future_valid = temporal_mask(batch, "future_valid_mask", batch[future_key])
+-        future_target = pad_future_frames(batch[obs_key], batch[future_key], future_valid)
+-        horizon = future_target.shape[1]
++        cached_latents = 'cached_future_latent' in batch
++        if cached_latents:
++            if self.training_mode != 'joint' or 'cached_observed_latent' not in batch:
++                raise ValueError('cached LeanVAE inputs require both observed/future joint latents')
++            future_valid = temporal_mask(batch, 'future_valid_mask', batch['future_valid_mask'])
++            horizon = future_valid.shape[1]
++            future_target = None
++            if diagnostics and self.event_token_keep is None:
++                raise ValueError('dense decoded diagnostics require online future event targets')
++        else:
++            future_valid = temporal_mask(batch, "future_valid_mask", batch[future_key])
++            future_target = pad_future_frames(batch[obs_key], batch[future_key], future_valid)
++            horizon = future_target.shape[1]
+         expected_horizon = self.event_prediction_horizon(
+             action_target.shape[1] if action_target is not None else horizon)
+         if horizon != expected_horizon:
+             raise ValueError('future target length differs from configured event horizon')
+-        sampled_future = self.temporal_sampling.sample(future_target)
++        sampled_future = None if cached_latents else self.temporal_sampling.sample(future_target)
+         latent_time_valid = self.temporal_sampling.mask(future_valid)
+         # Encode clean inputs once; never pass noisy voxels through the VAE.
+         with torch.no_grad():
+-            if self.event_temporal_compression == 4:
++            if cached_latents:
++                observed, clean_event = batch['cached_observed_latent'].float(), batch['cached_future_latent'].float()
++                if (observed.ndim != 5 or clean_event.ndim != 6 or
++                        clean_event.shape != (observed.shape[0], self.temporal_sampling.future_slices(horizon), *observed.shape[1:]) or
++                        observed.shape[1:3] != (self.num_event_cameras, self.latent_channels)):
++                    raise ValueError('invalid cached LeanVAE latent geometry')
++            elif self.event_temporal_compression == 4:
+                 encoded = self.event_codec.encode(torch.cat((batch[obs_key][:, None], sampled_future), 1))
+                 observed, clean_event = encoded[:, 0], encoded[:, 1:]
+             else:
+@@ -733,7 +810,9 @@ class EWMModel(nn.Module):
+         mark("flow_prepare")
+         encoded_context = self._context(batch, context)
+         mark("context_encode")
+-        ev, av = self.predict_velocity(observed, batch.get("proprio"), e, a, t, encoded_context)
++        token_indices = self.routing_indices(batch, clean_event.shape[1])
++        route_kwargs = {} if token_indices is None else {'token_indices': token_indices}
++        ev, av = self.predict_velocity(observed, batch.get("proprio"), e, a, t, encoded_context, **route_kwargs)
+         mark("dit_forward")
+         valid = batch.get("valid_region_mask")
+         latent_valid = None
+@@ -744,6 +823,10 @@ class EWMModel(nn.Module):
+         if latent_time_valid is not None:
+             time_weights = expand_time(latent_time_valid, ev)
+             latent_valid = time_weights if latent_valid is None else latent_valid * time_weights
++        if token_indices is not None:
++            spatial_weights = latent_selection_mask(token_indices[:, 1:], ev.shape[-2], ev.shape[-1],
++                                                    self.latent_patch_size, ev.dtype)
++            latent_valid = spatial_weights if latent_valid is None else latent_valid * spatial_weights
+         event_error = (ev.float() - et.float()).square()
+         event_loss = masked_mean(event_error, latent_valid)
+         action_loss = (masked_mean((av.float() - at.float()).square(),
+@@ -757,7 +840,7 @@ class EWMModel(nn.Module):
+         result = {"loss": event_loss + action_loss, target_loss_key: event_loss,
+                   "loss_action": action_loss, "latent_flow_mse": event_loss.detach(),
+                   "latent_x0_mse": latent_mse}
+-        if diagnostics:
++        if diagnostics and token_indices is None:
+             with torch.no_grad():
+                 n = min(self.diagnostic_samples, x0.shape[0])
+                 pred = self._decode_future(observed[:n], x0[:n])
+@@ -819,11 +902,17 @@ class EWMModel(nn.Module):
+         """Backward Euler; single-expert modes return only their active modality."""
+         from openwam.model.video_backbone.cosmos_predict25.scheduler import CosmosFlowSchedulerAdapter
+
++        if self.training_mode == "current_event_action":
++            from .current_event_action import sample_current_event_actions
++            return sample_current_event_actions(self, batch, horizon=horizon, normalizer=normalizer,
++                num_steps=num_steps, context=context, generator=generator, cache_context_kv=cache_context_kv)
+         if self.training_mode in ("joint", "event_only"):
+             batch = self._normalize_event_counts(batch)
+         action_only = self.training_mode == "action_only"
+         if horizon <= 0 or num_steps <= 0:
+             raise ValueError("horizon and num_steps must be positive")
++        if self.event_token_keep is not None and decode_future:
++            raise ValueError('sparse policy has no dense reconstruction: use decode_future=False')
+         if not action_only:
+             event_horizon = self.event_prediction_horizon(horizon)
+         was_training = self.training
+@@ -849,17 +938,22 @@ class EWMModel(nn.Module):
+                 device=obs.device, dtype=torch.float32, generator=generator))
+             a = (torch.randn((b, horizon, 7), device=obs.device, dtype=torch.float32, generator=generator)
+                  if self.training_mode != "event_only" else None)
++            token_indices = self.routing_indices(batch, e.shape[1]) if self.event_router is not None else None
++            route_kwargs = {} if token_indices is None else {'token_indices': token_indices}
+             scheduler = CosmosFlowSchedulerAdapter(shift_video=1.0)
+             scheduler.set_timesteps(num_steps)
+             for sigma, timestep in zip(scheduler.sigmas, scheduler.timesteps):
+                 t = sigma.to(a if action_only else e).expand(b)
+                 ev, av = predict(
+-                    observed, batch.get("proprio"), e, a, t, ctx, context_kv=context_kv)
++                    observed, batch.get("proprio"), e, a, t, ctx, context_kv=context_kv, **route_kwargs)
+                 if e is not None:
+                     e = scheduler.step(ev, timestep, e)
+                 if a is not None:
+                     a = scheduler.step(av, timestep, a)
+             result = {} if action_only else {"future_latent": e}
++            if token_indices is not None:
++                result = {'future_latent_patches': select_latent_patches(e, token_indices[:, 1:], self.latent_patch_size),
++                          'event_token_indices': token_indices}
+             if return_observed_latent and not action_only:
+                 # Reuse the exact condition used for sampling during post-trial decoding.
+                 result["observed_latent"] = observed
+diff --git a/OpenWAM/openwam/model/architectures/ewm_checkpoint.py b/OpenWAM/openwam/model/architectures/ewm_checkpoint.py
+index c016ab3..b78b729 100644
+--- a/OpenWAM/openwam/model/architectures/ewm_checkpoint.py
++++ b/OpenWAM/openwam/model/architectures/ewm_checkpoint.py
+@@ -7,13 +7,16 @@ def normalize_policy_payload(payload):
+     mode = config.get('training_mode', 'joint')
+     format_name = payload.get('format')
+     accepted = {
+-        'joint': {'ewm_wan_latent_v2', 'ewm_rgb_event_memory_120hz_v2'},
++        'joint': {'ewm_wan_latent_v2', 'ewm_rgb_event_memory_120hz_v2', 'ewm_sparse_event_latent_v1'},
+         'event_only': {'ewm_wan_latent_v2', 'ewm_rgb_event_memory_120hz_v2'},
+         'rgb_action': {'ewm_rgb_action_latent_v1'},
+         'action_only': {'ewm_action_only_v1', 'ewm_action_only_v2'},
++        'current_event_action': {'ewm_current_event_action_v1'},
+     }
+     if format_name not in accepted.get(mode, set()):
+         raise ValueError('incompatible EWM checkpoint format and training_mode combination')
++    if (format_name == 'ewm_sparse_event_latent_v1') != (config.get('event_token_keep') is not None):
++        raise ValueError('sparse event checkpoint format must explicitly match routing configuration')
+     legacy_memory = format_name == 'ewm_rgb_event_memory_120hz_v2'
+     if legacy_memory != (config.get('type', 'ewm') == 'ewm_rgb_event_memory'):
+         raise ValueError('checkpoint format and model type must match')
+diff --git a/OpenWAM/scripts/eval_ewm/check_ewm_policy_server.py b/OpenWAM/scripts/eval_ewm/check_ewm_policy_server.py
+index 41318e4..12b462e 100644
+--- a/OpenWAM/scripts/eval_ewm/check_ewm_policy_server.py
++++ b/OpenWAM/scripts/eval_ewm/check_ewm_policy_server.py
+@@ -51,6 +51,14 @@ def check_server(ready, prompt, *, require_compiled=False, require_no_cudagraphs
+                     decode_future_events=False, event_time_contract=EVENT_TIME_CONTRACT,
+                     observation_row_offset=0, timing=dict(obs_video_time_s=now, proprio_time_s=now,
+                         obs_event_start_s=(anchor-1)/30, obs_event_end_s=now))
++                if metadata.get('policy_descriptor', {}).get('event_history_steps'):
++                    # Synthetic causal motion; reconnects reuse the same inputs and seeds.
++                    arrays['obs_voxel'][:, :, 64:96, 64+anchor:96+anchor] = 5
++                    arrays['pruning_prev_voxel'] = np.zeros_like(arrays['obs_voxel'])
++                    previous = max(0, anchor - 4)
++                    arrays['pruning_prev_voxel'][:, :, 64:96, 64+previous:96+previous] = 5
++                    header.update(observation_step=anchor, pruning_history_steps=min(anchor, 4),
++                                  pruning_prev_observation_step=previous)
+                 if rgb_state_only:
+                     arrays = {k: arrays[k] for k in ('obs_video', 'proprio')}
+                     header.pop('event_time_contract')
+diff --git a/OpenWAM/scripts/train_ewm/prepare_ablation_caches.py b/OpenWAM/scripts/train_ewm/prepare_ablation_caches.py
+new file mode 100644
+index 0000000..2b74f09
+--- /dev/null
++++ b/OpenWAM/scripts/train_ewm/prepare_ablation_caches.py
+@@ -0,0 +1,132 @@
++"""Reuse current-DINO preparation and cache exact per-anchor LeanVAE windows."""
++from pathlib import Path
++import fcntl
++import gc
++import json
++import os
++import sys
++import time
++import numpy as np
++import torch
++
++ROOT = Path(os.environ['EWM_PROJECT_ROOT']).resolve()
++CACHE = Path(os.environ['EWM_EIGHT_CACHE']).resolve()
++sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
++from scripts.train_ewm.prepare_piper_current_dino import prepare_task, write_json
++from openwam.dataloader.ewm_dataset import EWMDataset
++from openwam.dataloader.piper_training_data import DYNAMIC_TASKS
++from openwam.dataloader.lean_window_cache import cache_spec, event_window_inputs, window_source, digest
++from openwam.model.architectures.lean_event_codec import LeanEventCodec
++from openwam.model.video_backbone.encoder.dinov3 import DinoV3VideoEncoder
++from openwam.dataloader.piper_training_data import validate_exports
++
++
++@torch.inference_mode()
++def encode_windows(dataset, row, anchors, codec, device):
++    if not 1 <= len(anchors) <= 16:
++        raise ValueError('fixed Lean cache batch is 16 anchors / 32 camera videos')
++    inputs = event_window_inputs(dataset, row, anchors)
++    count = len(inputs)
++    if count < 16:
++        inputs = torch.cat((inputs, inputs[-1:].expand(16-count,*inputs.shape[1:])),0)
++    encoded = codec.encode(inputs.to(device))[:count].cpu().contiguous()
++    bits = encoded.to(torch.bfloat16)
++    # Codec returns FP32 containers of native BF16 values. Reject extra lossy
++    # quantization if the implementation ever changes its output representation.
++    torch.testing.assert_close(bits.float(), encoded, rtol=0, atol=0)
++    return bits
++
++
++def prepare_lean(task, codec, device):
++    target = CACHE/'lean_windows_stride2_b32'/f'piper_{task}'
++    target.mkdir(parents=True, exist_ok=True)
++    with (target/'.prepare.lock').open('a') as lock:
++        fcntl.flock(lock, fcntl.LOCK_EX)
++        dataset = EWMDataset(ROOT/'datasets'/f'piper_{task}', chunk_size=24, voxel_bins=1,
++            event_camera_mode='dual', pad_tail=True, compact_events=True,
++            normalization_stats_path=CACHE/'shared_normalization.json',
++            event_frame_cache_dir=CACHE/f'piper_{task}'/'event_frames')
++        spec = cache_spec(dataset, ROOT/'pretrained/leanvae')
++        manifest = {'spec':spec, 'episodes':{}}
++        with torch.inference_mode():
++            for _,row in dataset.episodes.iterrows():
++                ep, length = int(row['episode_index']), int(row['length'])
++                path = target/f'episode_{ep:06d}.npy'
++                receipt = target/f'episode_{ep:06d}.json'
++                source = window_source(dataset,row)
++                if receipt.exists():
++                    old = json.loads(receipt.read_text())
++                    if old['spec'] != spec or old['entry']['source'] != source or not old['entry']['verified']:
++                        raise ValueError(f'Stale Lean cache receipt: {receipt}')
++                    if digest(path) != old['entry']['sha256']:
++                        raise ValueError(f'Lean cache content changed: {path}')
++                    manifest['episodes'][str(ep)] = old['entry']
++                    continue
++                temporary = path.with_suffix('.partial.npy')
++                values = np.lib.format.open_memmap(temporary, mode='w+', dtype=np.uint16,
++                    shape=(length,4,2,16,32,32))
++                for start in range(0,length,16):
++                    anchors = np.arange(start,min(start+16,length))
++                    values[start:start+len(anchors)] = encode_windows(dataset,row,anchors,codec,device).view(torch.uint16).numpy()
++                values.flush()
++                anchors = np.unique([0,min(4,length-1),length//2,max(0,length-25),length-1])
++                fresh = encode_windows(dataset,row,anchors,codec,device)
++                stored = torch.from_numpy(values[anchors].copy()).view(torch.bfloat16)
++                torch.testing.assert_close(stored.float(),fresh.float(),rtol=.01,atol=.02)
++                error = float((stored.float()-fresh.float()).abs().max())
++                # Per-episode causality check: change all future events while
++                # retaining the current event; the observed latent must agree.
++                frames = event_window_inputs(dataset,row,[length//2])
++                frames = frames.expand(16,*frames.shape[1:]).clone().to(device)
++                observed = codec.encode(frames)[:,0]
++                frames[:,1:] = 0
++                changed = codec.encode(frames)[:,0]
++                torch.testing.assert_close(observed,changed,rtol=.01,atol=.02)
++                causal_error = float((observed-changed).abs().max())
++                if source != window_source(dataset,row):
++                    raise ValueError('Source changed during Lean cache preparation')
++                del values
++                temporary.replace(path)
++                entry = dict(file=path.name, source=source, verified=True,
++                    checked_anchors=anchors.tolist(), max_abs_error=error,
++                    observed_future_perturbation_max_abs_error=causal_error, sha256=digest(path))
++                write_json(receipt, {'spec':spec,'entry':entry})
++                manifest['episodes'][str(ep)] = entry
++                print('LEAN_WINDOW_VERIFIED',task,ep,length,error,causal_error,flush=True)
++        write_json(target/'manifest.json',manifest)
++        print('LEAN_WINDOW_COMPLETE',task,len(manifest['episodes']),flush=True)
++
++
++def main():
++    started = time.monotonic()
++    validate_exports(ROOT)
++    if (ROOT / 'datasets') in (CACHE, *CACHE.parents):
++        raise ValueError('use a derived cache outside the datasets directory')
++    torch.set_num_threads(4)
++    device = torch.device('cuda')
++    encoder = DinoV3VideoEncoder.from_pretrained(str(ROOT/'pretrained/dinov3-vitl16'))
++    encoder = encoder.to(device).eval().requires_grad_(False)
++    for task in DYNAMIC_TASKS:
++        prepare_task(ROOT,CACHE/'current_dino_fixed32',task,encoder,device,32)
++    del encoder
++    gc.collect()
++    torch.cuda.empty_cache()
++    codec = LeanEventCodec(ROOT/'pretrained/leanvae',batch_size=32).to(device).eval()
++    for task in DYNAMIC_TASKS:
++        prepare_lean(task,codec,device)
++    files = {}
++    for name in ('current_dino_fixed32','lean_windows_stride2_b32'):
++        for path in sorted((CACHE/name).rglob('*')):
++            if path.is_file() and path.suffix in ('.npy','.json'):
++                files[str(path.relative_to(CACHE))] = {'bytes':path.stat().st_size,'sha256':digest(path)}
++    report = dict(passed=True, tasks=list(DYNAMIC_TASKS), files=files,
++        dino='full16x16 dual grids, BF16 storage, fixed batch32 frame pairs, no learned projection',
++        lean='per-anchor current1+future12 sampled frames -> 4 dual latent slices; native BF16; fixed32 camera videos',
++        verification='Per-episode online re-encoding samples, VAE observed-latent causality, all cache file SHA256',
++        gpu=torch.cuda.get_device_name(), runtime_s=time.monotonic()-started)
++    write_json(CACHE/'frozen_caches_ready.json', report)
++    print('FROZEN_CACHES_READY',len(files),flush=True)
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/OpenWAM/scripts/train_ewm/prepare_piper_current_dino.py b/OpenWAM/scripts/train_ewm/prepare_piper_current_dino.py
+index 605ba2a..44ab112 100644
+--- a/OpenWAM/scripts/train_ewm/prepare_piper_current_dino.py
++++ b/OpenWAM/scripts/train_ewm/prepare_piper_current_dino.py
+@@ -54,6 +54,7 @@ def prepare_task(root, cache, task, encoder, device, batch_size):
+     import torch
+     from openwam.dataloader.ewm_dataset import EWMDataset
+     from openwam.dataloader.current_dino_cache import dino_fingerprint, source_signature
++    from openwam.dataloader.lean_window_cache import digest
+
+     target = cache/f'piper_{task}/dino_current16'
+     target.mkdir(parents=True, exist_ok=True)
+@@ -82,6 +83,8 @@ def prepare_task(root, cache, task, encoder, device, batch_size):
+                     saved = json.loads(receipt.read_text())
+                     if saved.get('spec') != spec or saved.get('entry') != entry or not saved.get('verified'):
+                         raise ValueError(f'stale current DINO receipt: {receipt}')
++                    if saved.get('sha256') != digest(path):
++                        raise ValueError(f'current DINO cache content changed: {path}')
+                     array = np.load(path, mmap_mode='r', allow_pickle=False)
+                     if array.shape != (length,2,1024,16,16) or array.dtype != np.uint16:
+                         raise ValueError(f'invalid completed cache: {path}')
+@@ -105,7 +108,8 @@ def prepare_task(root, cache, task, encoder, device, batch_size):
+                 del array
+                 partial.replace(path)
+                 write_json(receipt,dict(spec=spec,entry=entry,verified=True,
+-                                       checked_frames=indices.tolist(),max_abs_error=error))
++                                       checked_frames=indices.tolist(),max_abs_error=error,
++                                       sha256=digest(path)))
+                 manifest['episodes'][str(ep)] = entry
+                 print('CURRENT_DINO_VERIFIED',task,ep,length,error,flush=True)
+         write_json(target/'manifest.json',manifest)
+diff --git a/OpenWAM/scripts/train_ewm/train_ewm.py b/OpenWAM/scripts/train_ewm/train_ewm.py
+index 16e7d2c..05bad4b 100644
+--- a/OpenWAM/scripts/train_ewm/train_ewm.py
++++ b/OpenWAM/scripts/train_ewm/train_ewm.py
+@@ -108,6 +108,7 @@ def train(cfg, *, dataset=None, model=None, accelerator=None):
+     t = cfg.training
+     log_every = int(getattr(t, "log_every", 1))
+     diagnostic_every = int(getattr(t, "diagnostic_every", log_every))
++    decode_diagnostics = cfg.model.get('event_token_keep') is None
+     profile_segments = bool(getattr(t, "profile_segments", False))
+     profile_warmup_steps = int(getattr(t, "profile_warmup_steps", 20))
+     profile_log_every = int(getattr(t, "profile_log_every", 20))
+@@ -178,7 +179,11 @@ def train(cfg, *, dataset=None, model=None, accelerator=None):
+     if isinstance(dataset, EWMMixedEventOnlyDataset) and getattr(model, "training_mode", "joint") != "event_only":
+         raise ValueError("ewm_mixed_event_only requires model.training_mode=event_only")
+     rgb_mode = getattr(model, "training_mode", "joint") == "rgb_action"
+-    action_only = getattr(model, "training_mode", "joint") == "action_only"
++    current_event = getattr(model, "training_mode", "joint") == "current_event_action"
++    action_only = getattr(model, "training_mode", "joint") in ("action_only", "current_event_action")
++    from openwam.dataloader.current_event_action import CurrentEventActionDataset
++    if current_event != isinstance(dataset, CurrentEventActionDataset):
++        raise ValueError("current-event mode requires its causal current-only dataset")
+     if rgb_mode != isinstance(dataset, (PiperRGBActionDataset, PiperMultiTaskRGBActionDataset)):
+         raise ValueError("rgb_action mode requires the Piper RGB-action dataloader, and vice versa")
+     if action_only != isinstance(dataset, (PiperActionOnlyDataset, PiperMultiTaskActionDataset)):
+@@ -186,7 +191,7 @@ def train(cfg, *, dataset=None, model=None, accelerator=None):
+     if getattr(model, "training_mode", "joint") != "joint" and pure_noise_eval is not None and bool(pure_noise_eval.enabled):
+         raise ValueError("the pure_noise_eval launcher requires event-action training")
+     for name in ("voxel_bins", "event_camera_mode"):
+-        if not action_only and hasattr(dataset, name) and getattr(dataset, name) != getattr(model, name):
++        if (not action_only or current_event) and hasattr(dataset, name) and getattr(dataset, name) != getattr(model, name):
+             raise ValueError(f"model and dataloader {name} must match")
+     compile_core = bool(getattr(t, "compile_core", False))
+     if compile_core and accelerator.num_processes > 1:
+@@ -364,6 +369,12 @@ def train(cfg, *, dataset=None, model=None, accelerator=None):
+             batches_consumed = 0
+         for batch in epoch_loader:
+             batches_consumed += 1
++            if cfg.dataloader.get('lean_vae_cache_root'):
++                required = {'cached_observed_latent', 'current_dino_features'}
++                if not current_event:
++                    required.add('cached_future_latent')
++                if not required <= batch.keys():
++                    raise ValueError('Frozen-cache training must provide both DINO and LeanVAE tensors; no online fallback')
+             timings = None
+             if profile_segments:
+                 now = time.perf_counter()
+@@ -375,7 +386,7 @@ def train(cfg, *, dataset=None, model=None, accelerator=None):
+                 )
+             profile_mark(timings, "materialize")
+             with accelerator.accumulate(model):
+-                diagnose = (step + 1) % diagnostic_every == 0 or step + 1 == t.max_steps
++                diagnose = decode_diagnostics and ((step + 1) % diagnostic_every == 0 or step + 1 == t.max_steps)
+                 losses = model(batch, diagnostics=diagnose, profile_timing=profile_segments)
+                 if profile_segments:
+                     timings.update(losses.pop("_profile"))
+@@ -408,7 +419,7 @@ def train(cfg, *, dataset=None, model=None, accelerator=None):
+             accumulated.zero_()
+             micro_steps = 0
+             should_log = step % log_every == 0 or step == t.max_steps
+-            should_diagnose = step % diagnostic_every == 0 or step == t.max_steps
++            should_diagnose = decode_diagnostics and (step % diagnostic_every == 0 or step == t.max_steps)
+             if accelerator.is_main_process and (should_log or should_diagnose):
+                 metrics = dict(
+                     zip(("loss_total", *metric_keys[1:]), metrics_values),
+@@ -489,7 +500,7 @@ def train(cfg, *, dataset=None, model=None, accelerator=None):
+                     temporary = output / "checkpoint.tmp"
+                     torch.save(
+                         dict(
+-                            format=("ewm_action_only_v2" if action_only else "ewm_rgb_action_latent_v1" if rgb_mode else "ewm_wan_latent_v2"),
++                            format=("ewm_current_event_action_v1" if current_event else "ewm_sparse_event_latent_v1" if not decode_diagnostics else "ewm_action_only_v2" if action_only else "ewm_rgb_action_latent_v1" if rgb_mode else "ewm_wan_latent_v2"),
+                             model=policy_model.policy_state_dict(state),
+                             model_config=OmegaConf.to_container(cfg.model, resolve=True),
+                             step=step,
+diff --git a/OpenWAM/tests/test_current_event_action.py b/OpenWAM/tests/test_current_event_action.py
+new file mode 100644
+index 0000000..473f12e
+--- /dev/null
++++ b/OpenWAM/tests/test_current_event_action.py
+@@ -0,0 +1,86 @@
++import json
++from pathlib import Path
++from types import SimpleNamespace
++import numpy as np
++import pytest
++import torch
++from openwam.model.architectures.ewm import EWMModel
++from openwam.model.architectures.ewm_checkpoint import normalize_policy_payload
++from openwam.dataloader.current_event_action import CurrentLatentCache
++
++class Codec(torch.nn.Module):
++    latent_channels=16
++    spatial_compression=8
++    mode='joint'
++    def __init__(self):
++        super().__init__();self.lengths=[]
++    def encode(self,x):
++        self.lengths.append(x.shape[1]);assert x.shape[1]==1
++        return x.float().mean(3,keepdim=True).expand(-1,-1,-1,16,-1,-1)
++    def decode(self,*args,**kwargs):
++        raise AssertionError('future decoder called')
++
++def setup():
++    torch.manual_seed(42);torch.set_num_threads(2)
++    model=EWMModel(dim=32,action_hidden_dim=16,heads=2,layers=2,event_patch_size=4,
++        event_spatial_compression=32,event_camera_mode='dual',event_codec=Codec(),
++        training_mode='current_event_action',event_temporal_downsample=2,event_horizon=24)
++    batch={'cached_observed_latent':torch.randn(2,2,16,8,8),'proprio':torch.randn(2,8),
++           'action':torch.randn(2,24,7),'action_valid_mask':torch.ones(2,24,dtype=torch.bool)}
++    context=(torch.randn(2,5,32),torch.ones(2,5,dtype=torch.bool))
++    fixed={'context':context,'t':torch.tensor([.3,.8]),'action_noise':torch.randn(2,24,7)}
++    return model,batch,fixed
++
++def test_current_condition_gradients_and_action_only_loss():
++    model,batch,fixed=setup();out=model(batch,diagnostics=True,**fixed)
++    assert set(out)=={'loss','loss_action','action_x0_mse','action_x0_mae'}
++    assert model.event_head is None and model.event_codec.lengths==[]
++    out['loss'].backward()
++    missing=[n for n,p in model.named_parameters() if p.requires_grad and p.grad is None]
++    assert not missing,missing
++    assert model.event_input.weight.grad.abs().sum()>0
++    assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
++    changed=model({**batch,'cached_observed_latent':batch['cached_observed_latent']+2},**fixed)
++    assert not torch.allclose(out['loss'],changed['loss'])
++
++@pytest.mark.parametrize('key',['future_voxel','future_rgb','cached_future_latent','future_valid_mask'])
++def test_forbid_future_inputs(key):
++    model,batch,fixed=setup()
++    with pytest.raises(ValueError,match='forbids future'):
++        model({**batch,key:object()},**fixed)
++
++def test_no_event_noise_and_only_single_observation_encoded():
++    model,batch,fixed=setup()
++    with pytest.raises(ValueError,match='no future event noise'):model(batch,event_noise=object(),**fixed)
++    batch.pop('cached_observed_latent');batch['obs_voxel']=torch.ones(2,2,2,8,8)
++    model(batch,**fixed);assert model.event_codec.lengths==[1]
++
++def test_only_current_slice_is_read():
++    cache=object.__new__(CurrentLatentCache);bits=np.zeros((3,4,2,16,8,8),dtype=np.uint16)
++    cache.maps={0:bits};cache.files={};row={'episode_index':0,'length':3}
++    before=cache.observed(row,1);bits[:,1:]=65535
++    torch.testing.assert_close(before,cache.observed(row,1));assert before.shape==(2,16,8,8)
++
++def test_sampler_current_event_effect_cache_parity_and_no_forecast():
++    model,batch,fixed=setup();model.eval()
++    kwargs=dict(horizon=24,normalizer=SimpleNamespace(denormalize_action=lambda x:x),num_steps=4,context=fixed['context'])
++    sample=lambda b,cache:model.sample_policy(b,**kwargs,cache_context_kv=cache,generator=torch.Generator().manual_seed(4))
++    a=sample(batch,False);b=sample(batch,True)
++    assert set(a)=={'action','action_normalized'}
++    torch.testing.assert_close(a['action'],b['action'],atol=2e-6,rtol=2e-6)
++    c=sample({**batch,'cached_observed_latent':batch['cached_observed_latent']+2},True)
++    assert not torch.allclose(b['action'],c['action'])
++    assert a['action'].shape==(2,24,7) and torch.isfinite(a['action']).all()
++
++def test_current_checkpoint_roundtrip_and_format_guard():
++    model,_,_=setup();payload={'format':'ewm_current_event_action_v1','model_config':{'type':'ewm','training_mode':'current_event_action'},'model':model.policy_state_dict()}
++    checked=normalize_policy_payload(payload);restored,_,_=setup();restored.load_policy_state_dict(checked['model'])
++    with pytest.raises(ValueError,match='incompatible'):
++        normalize_policy_payload({**payload,'format':'ewm_wan_latent_v2'})
++
++def test_compile_fullgraph_current_core():
++    model,batch,fixed=setup();model.eval();obs=batch['cached_observed_latent'];a=batch['action']
++    expected=model.predict_velocity(obs,batch['proprio'],None,a,fixed['t'],fixed['context'])
++    compiled=torch.compile(model.predict_velocity,backend='aot_eager',fullgraph=True)
++    actual=compiled(obs,batch['proprio'],None,a,fixed['t'],fixed['context'])
++    assert actual[0] is None;torch.testing.assert_close(actual[1],expected[1])
+diff --git a/OpenWAM/tests/test_current_event_protocol.py b/OpenWAM/tests/test_current_event_protocol.py
+new file mode 100644
+index 0000000..50aa2b3
+--- /dev/null
++++ b/OpenWAM/tests/test_current_event_protocol.py
+@@ -0,0 +1,46 @@
++import importlib.util,json
++from pathlib import Path
++from types import SimpleNamespace
++import numpy as np
++import pytest
++from piper_policies.metadata import load_metadata,hello_metadata
++from piper_policies.contract import validate_request
++
++@pytest.fixture
++def descriptor(tmp_path):
++    (tmp_path/'checkpoint_step_080000.pt').write_bytes(b'metadata-test-only')
++    (tmp_path/'config.yaml').write_text('model:\n  training_mode: current_event_action\n  event_camera_mode: dual\n  voxel_bins: 1\n  event_horizon: 24\ndataloader:\n  type: ewm_piper_multitask_current_event_action\n  chunk_size: 24\n')
++    (tmp_path/'normalization.json').write_text(json.dumps({'voxel':{'num_bins':1,'count_clip':15},'sources':{}}))
++    return load_metadata(tmp_path)[3]
++
++def request(d):
++    header=dict(op='predict',raw=True,seed=4,sampling_steps=4,action_chunk_size=24,prompt='move the object',step=80000,observation_step=3,observation_time_s=.1,event_time_contract=d['event_time_contract'],timing=dict(obs_video_time_s=.1,proprio_time_s=.1,obs_event_start_s=2/30,obs_event_end_s=.1))
++    arrays={'obs_video':np.zeros((2,3,256,256),np.uint8),'proprio':np.zeros(8,np.float32),'obs_voxel':np.ones((2,2,256,256),np.float32)}
++    return header,arrays
++
++def test_current_event_input_and_no_future_capability(descriptor):
++    assert descriptor['event_horizon']==0 and descriptor['prediction_kind'] is None
++    assert not descriptor['post_trial_visualization_supported'] and descriptor['event_history_steps']==0
++    header,arrays=request(descriptor);obs=validate_request(header,arrays,descriptor)
++    assert obs.voxel.shape==(2,2,256,256)
++    with pytest.raises(ValueError,match='observation arrays'):
++        validate_request(header,{k:v for k,v in arrays.items() if k!='obs_voxel'},descriptor)
++    with pytest.raises(ValueError,match='does not support prediction recording'):
++        validate_request({**header,'record_prediction':{'session':'x'}},arrays,descriptor)
++
++def test_evaluator_accepts_current_event_mode(descriptor):
++    from piper_bench.evaluation.policy_client import validate_descriptor
++    args=SimpleNamespace(latency_aware=True,min_execution_steps=8,latency_controller='continuous',execution_horizon=10,checkpoint_step=80000,record_predictions=False,decode_predicted_events=False)
++    step,cameras=validate_descriptor(hello_metadata(descriptor),args)
++    assert step==80000 and len(cameras)==2
++    assert args.policy_mode=='current_event_action' and args.event_prediction_horizon==0
++
++def test_formal_profile_has_no_forecast_and_fixed_protocol(tmp_path):
++    root=Path(__file__).resolve().parents[2]
++    spec=importlib.util.spec_from_file_location('current_event_formal',root/'scripts/eval_piper_final.py')
++    m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
++    profile=json.loads(m.PROFILE.read_text());args=m.parser().parse_args(['--checkpoint-dir',str(tmp_path),'--output-dir',str(tmp_path/'out')])
++    cmd=m.build_command(args,profile,'current_event_action')
++    assert '--no-record-predictions' in cmd and '--record-predictions' not in cmd
++    for flag,value in [('--trials','50'),('--sampling-steps','4'),('--min-execution-steps','8'),('--latency-controller','continuous')]:
++        assert cmd[cmd.index(flag)+1]==value
+diff --git a/OpenWAM/tests/test_event_token_pruning.py b/OpenWAM/tests/test_event_token_pruning.py
+new file mode 100644
+index 0000000..b3bcd10
+--- /dev/null
++++ b/OpenWAM/tests/test_event_token_pruning.py
+@@ -0,0 +1,187 @@
++"""Numerical and causal gates for the isolated SP4 pruning experiment."""
++from types import SimpleNamespace
++import numpy as np
++import pandas as pd
++import pytest
++import torch
++
++from openwam.model.architectures.ewm import EWMModel, event_action_coordinates
++from openwam.model.architectures.event_token_routing import CausalEventRouter, latent_selection_mask
++from openwam.model.architectures.ewm_checkpoint import normalize_policy_payload
++from tests.ewm_helpers import options, full_grid_batch
++
++
++@pytest.fixture(autouse=True)
++def cpu_threads():
++    torch.set_num_threads(2)
++
++
++def model(keep=16, **kwargs):
++    return EWMModel(**options(cameras=2), event_temporal_downsample=2,
++                    event_token_keep=keep, **kwargs)
++
++
++def batch():
++    x = full_grid_batch(cameras=2, horizon=24)
++    x['pruning_prev_voxel'] = x['obs_voxel'].roll(-4, -1)
++    x['pruning_history_steps'] = torch.tensor([4])
++    return x
++
++
++def velocity_args(batch_size=2):
++    obs = torch.randn(batch_size, 2, 16, 32, 32)
++    event = torch.randn(batch_size, 3, 2, 16, 32, 32)
++    action = torch.randn(batch_size, 24, 7)
++    ctx = (torch.randn(batch_size, 3, 16), torch.ones(batch_size, 3, dtype=torch.bool))
++    return obs, torch.randn(batch_size, 8), event, action, torch.full((batch_size,), .5), ctx
++
++
++def test_full_budget_matches_dense_forward_and_gradients():
++    torch.manual_seed(3)
++    dense, sparse = model(None), model(64)
++    sparse.load_state_dict(dense.state_dict())
++    args = velocity_args()
++    ids = torch.arange(64).expand(2, 4, 2, 64)
++    expected = dense.predict_velocity(*args)
++    actual = sparse.predict_velocity(*args, token_indices=ids)
++    for a, e in zip(actual, expected):
++        torch.testing.assert_close(a, e)
++    sum(v.square().mean() for v in expected).backward()
++    sum(v.square().mean() for v in actual).backward()
++    for (name, p), (_, q) in zip(dense.named_parameters(), sparse.named_parameters()):
++        if p.grad is not None:
++            torch.testing.assert_close(p.grad, q.grad, msg=name)
++
++
++def test_per_sample_coordinates_permutation_and_unselected_noise_independence():
++    torch.manual_seed(4)
++    m = model()
++    args = velocity_args()
++    ids = torch.stack([torch.randperm(64)[:16] for _ in range(16)]).reshape(2, 4, 2, 16)
++    seen = []
++    hook = m.blocks[0].register_forward_pre_hook(lambda module, a: seen.append((a[0].shape, a[5].detach().clone())))
++    output = m.predict_velocity(*args, token_indices=ids)
++    hook.remove()
++    assert seen[0][0] == (2, 128, 16)
++    coords = seen[0][1].reshape(2, 4, 2, 16, 3)
++    torch.testing.assert_close(coords[..., 1], (ids // 8).to(coords))
++    torch.testing.assert_close(coords[..., 2], (ids % 8).to(coords))
++    torch.testing.assert_close(coords[:, :, 0, 0, 0], torch.tensor([[0., 5., 13., 21.]]).expand(2, -1))
++    shuffled = m.predict_velocity(*args, token_indices=ids.flip(-1))
++    for a, e in zip(shuffled, output):
++        torch.testing.assert_close(a, e, atol=2e-6, rtol=2e-5)
++    changed = list(args)
++    mask = latent_selection_mask(ids[:, 1:], 32, 32, 4, torch.float32)
++    changed[2] = args[2] + 100 * (1-mask)
++    untouched = m.predict_velocity(*changed, token_indices=ids)
++    for a, e in zip(untouched, output):
++        torch.testing.assert_close(a, e)
++    assert torch.count_nonzero(output[0] * (1-mask)) == 0
++
++
++def test_router_moves_causally_and_handles_empty_initial_observation():
++    current = torch.zeros(2, 2, 2, 256, 256)
++    previous = torch.zeros_like(current)
++    torch.manual_seed(10)
++    texture = torch.rand(2, 16, 16)
++    previous[0, 0, :, 100:116, 92:108] = texture
++    current[0, 0, :, 100:116, 100:116] = texture
++    router = CausalEventRouter(1)
++    ids = router(current, previous, torch.tensor([4, 0]), torch.tensor([5., 13., 21.]))
++    assert ids.shape == (2, 4, 2, 1)
++    assert ids[0, -1, 0, 0] % 8 > ids[0, 0, 0, 0] % 8
++    assert torch.equal(ids[1, 0], ids[1, -1])
++    ids16 = CausalEventRouter(16)(current, previous, torch.tensor([4, 0]), torch.tensor([5., 13., 21.]))
++    assert (ids16.sort(-1).values.diff(dim=-1) > 0).all()
++    with pytest.raises(ValueError, match='future'):
++        router(current, previous, torch.tensor([-1, 4]), torch.tensor([5.]))
++
++
++def test_future_labels_never_select_routes_and_uint8_matches_float():
++    m, x = model(), batch()
++    x['obs_voxel'] = torch.randint(16, x['obs_voxel'].shape, dtype=torch.uint8)
++    x['pruning_prev_voxel'] = torch.randint(16, x['pruning_prev_voxel'].shape, dtype=torch.uint8)
++    ids = m.routing_indices(x, 3)
++    changed = {**x, 'future_voxel': torch.randn_like(x['future_voxel']) * 100,
++               'action': x['action'] * 100, 'proprio': x['proprio'] * 100}
++    torch.testing.assert_close(ids, m.routing_indices(changed, 3))
++    normalized = {**x, 'obs_voxel': x['obs_voxel'].float()/15,
++                  'pruning_prev_voxel': x['pruning_prev_voxel'].float()/15}
++    torch.testing.assert_close(ids, m.routing_indices(normalized, 3))
++
++
++def test_training_gradients_and_four_step_sampling_keep_routes_fixed():
++    torch.manual_seed(13)
++    m, x = model(), batch()
++    output = m(x, diagnostics=True)
++    assert all(torch.isfinite(v).all() for v in output.values())
++    output['loss'].backward()
++    for name in ('event_head.1.weight', 'action_head.1.weight', 'event_input.weight'):
++        p = dict(m.named_parameters())[name]
++        assert p.grad is not None and p.grad.abs().sum() > 0
++    assert all(p.grad is None for p in m.event_codec.parameters())
++    seen = []
++    predict = m.predict_velocity
++    def record(*a, **kw):
++        seen.append(kw['token_indices'].clone())
++        return predict(*a, **kw)
++    m.predict_velocity = record
++    inference = {k:v for k,v in x.items() if k not in ('action', 'future_voxel')}
++    sampled = m.sample_policy(inference, horizon=24, num_steps=4, decode_future=False,
++                              normalizer=SimpleNamespace(denormalize_action=lambda a:a))
++    assert sampled['action'].shape == (1, 24, 7)
++    assert sampled['future_latent_patches'].shape == (1, 3, 2, 16, 256)
++    assert 'future_latent' not in sampled and 'future_voxel' not in sampled
++    assert len(seen) == 4 and all(torch.equal(seen[0], v) for v in seen)
++    with pytest.raises(ValueError, match='no dense reconstruction'):
++        m.sample_policy(inference, horizon=24)
++
++
++def test_sparse_loss_masks_invalid_tail_and_preserves_dense_scale_at_full_budget():
++    torch.manual_seed(14)
++    dense, full = model(None), model(64)
++    full.load_state_dict(dense.state_dict())
++    x = batch()
++    torch.manual_seed(2)
++    reference = dense(x)
++    torch.manual_seed(2)
++    actual = full(x)
++    for key in reference:
++        torch.testing.assert_close(reference[key], actual[key])
++    m = model()
++    x['future_valid_mask'] = torch.arange(24)[None] < 8
++    x['action_valid_mask'] = torch.arange(24)[None] < 8
++    changed = {**x, 'future_voxel': x['future_voxel'].clone(), 'action':x['action'].clone()}
++    changed['future_voxel'][:, 8:] = float('nan')
++    changed['action'][:, 8:] = float('nan')
++    torch.manual_seed(9)
++    expected = m(x)
++    torch.manual_seed(9)
++    actual = m(changed)
++    for key in expected:
++        torch.testing.assert_close(expected[key], actual[key])
++
++
++def test_checkpoint_format_prevents_silent_dense_load():
++    p = dict(format='ewm_sparse_event_latent_v1', model={}, model_config=dict(type='ewm', event_token_keep=16))
++    assert normalize_policy_payload(p)['model_config']['event_token_keep'] == 16
++    with pytest.raises(ValueError, match='routing'):
++        normalize_policy_payload({**p, 'format':'ewm_wan_latent_v2'})
++
++
++def test_history_reader_never_crosses_episode_start(monkeypatch):
++    from pathlib import Path
++    from openwam.dataloader.ewm_pruning_history import HistoryEWMDataset
++    from openwam.dataloader.ewm_dataset import EWMDataset
++    d = object.__new__(HistoryEWMDataset)
++    d._cumulative = np.array([0, 10, 20]); d.first_anchor = 0; d.window_stride = 1
++    d.episodes = pd.DataFrame([{'_data_offset': 0, 'data/chunk_index':0,'data/file_index':0},
++                               {'_data_offset': 10, 'data/chunk_index':0,'data/file_index':0}])
++    d.dataset_dir = Path('/unused'); d.data_path = 'data.parquet'
++    d.direct_event_frames = True; d.observation_row_offset = 0
++    monkeypatch.setattr(EWMDataset, '__getitem__', lambda self, index: {})
++    seen = []
++    d._direct_event_frames = lambda path, rows: (seen.append(rows) or torch.zeros(1,2,2,256,256))
++    assert d[10]['pruning_history_steps'] == 0 and seen[-1] == [10]
++    assert d[12]['pruning_history_steps'] == 2 and seen[-1] == [10]
++    assert d[16]['pruning_history_steps'] == 4 and seen[-1] == [12]
+diff --git a/OpenWAM/tests/test_event_token_pruning_compile.py b/OpenWAM/tests/test_event_token_pruning_compile.py
+new file mode 100644
+index 0000000..6a34fd6
+--- /dev/null
++++ b/OpenWAM/tests/test_event_token_pruning_compile.py
+@@ -0,0 +1,27 @@
++"""Exercise sparse routing indices through compiled forward and backward."""
++import torch
++
++from tests.test_event_token_pruning import model, velocity_args
++
++
++def test_compiled_sparse_core_matches_eager_with_changing_spatial_positions():
++    torch.set_num_threads(2)
++    torch.manual_seed(31)
++    eager, compiled = model(), model()
++    compiled.load_state_dict(eager.state_dict())
++    forward = torch.compile(compiled.predict_velocity, backend='aot_eager', fullgraph=True, dynamic=False)
++    args = velocity_args()
++    # Same tensor geometry, different original coordinates on consecutive calls.
++    for shift in (0, 19):
++        indices = (torch.arange(16).expand(2,4,2,16) + shift) % 64
++        expected = eager.predict_velocity(*args, token_indices=indices)
++        actual = forward(*args, token_indices=indices)
++        for a, b in zip(actual, expected):
++            torch.testing.assert_close(a,b,rtol=1e-4,atol=1e-5)
++        sum(x.square().mean() for x in expected).backward()
++        sum(x.square().mean() for x in actual).backward()
++        for (name,p),(_,q) in zip(eager.named_parameters(),compiled.named_parameters()):
++            if p.grad is not None:
++                torch.testing.assert_close(p.grad,q.grad,rtol=1e-4,atol=1e-5,msg=name)
++        eager.zero_grad(set_to_none=True)
++        compiled.zero_grad(set_to_none=True)
+diff --git a/OpenWAM/tests/test_lean_window_cache.py b/OpenWAM/tests/test_lean_window_cache.py
+new file mode 100644
+index 0000000..ace3a7e
+--- /dev/null
++++ b/OpenWAM/tests/test_lean_window_cache.py
+@@ -0,0 +1,94 @@
++from pathlib import Path
++from types import SimpleNamespace
++import json
++import numpy as np
++import pandas as pd
++import pytest
++import torch
++
++from openwam.dataloader.lean_window_cache import LeanWindowCache, cache_spec, event_window_inputs, window_source
++from tests.test_event_token_pruning import model, batch
++
++
++def test_window_input_offsets_match_stride2_and_repeat_episode_edge():
++    seen = []
++    d = SimpleNamespace(dataset_dir=Path('/unused'), data_path='data.parquet')
++    def read(path, indices):
++        seen.append(np.asarray(indices))
++        return torch.zeros(len(indices),2,2,256,256,dtype=torch.uint8)
++    d._direct_event_frames = read
++    row = {'length':30,'_data_offset':100,'data/chunk_index':0,'data/file_index':0}
++    x = event_window_inputs(d,row,[0,28,29])
++    assert x.shape == (3,13,2,2,256,256)
++    np.testing.assert_array_equal(seen[0].reshape(3,13)[0], 100+np.arange(0,25,2))
++    np.testing.assert_array_equal(seen[0].reshape(3,13)[1], [128]+[129]*12)
++    np.testing.assert_array_equal(seen[0].reshape(3,13)[2], [129]*13)
++    with pytest.raises(ValueError, match='episode'):
++        event_window_inputs(d,row,[-1])
++
++
++def test_cached_latents_match_online_loss_and_gradients_without_encoder_calls(monkeypatch):
++    torch.set_num_threads(2)
++    torch.manual_seed(18)
++    online, cached = model(), model()
++    cached.load_state_dict(online.state_dict())
++    x = batch()
++    encoded = online.event_codec.encode(torch.cat((x['obs_voxel'][:,None], x['future_voxel'][:,1::2]),1))
++    cached_x = {k:v for k,v in x.items() if k != 'future_voxel'}
++    cached_x.update(cached_observed_latent=encoded[:,0].to(torch.bfloat16),
++                    cached_future_latent=encoded[:,1:].to(torch.bfloat16),
++                    future_valid_mask=torch.ones(1,24,dtype=torch.bool))
++    def forbidden(*a, **kw):
++        raise AssertionError('Cached training called LeanVAE encode')
++    monkeypatch.setattr(cached.event_codec,'encode',forbidden)
++    torch.manual_seed(19)
++    a = online(x)
++    torch.manual_seed(19)
++    b = cached(cached_x)
++    for key in a:
++        torch.testing.assert_close(a[key],b[key])
++    a['loss'].backward(); b['loss'].backward()
++    for (name,p),(_,q) in zip(online.named_parameters(),cached.named_parameters()):
++        if p.grad is not None:
++            torch.testing.assert_close(p.grad,q.grad,msg=name)
++
++
++def make_cache(tmp_path):
++    (tmp_path/'data.parquet').write_bytes(b'fixture')
++    (tmp_path/'vae.ckpt').write_bytes(b'frozen fixture')
++    d = SimpleNamespace(dataset_dir=tmp_path,data_path='data.parquet',
++        direct_event_frames=True,voxel_bins=1,event_camera_mode='dual',pad_tail=True,
++        chunk_size=24,future_horizon=24,first_anchor=0,event_cameras=('cam0','cam_wrist'),
++        normalizer=SimpleNamespace(metadata={'voxel':{'count_clip':15}}),
++        episodes=pd.DataFrame([{'episode_index':0,'length':2,'_data_offset':0,
++                               'data/chunk_index':0,'data/file_index':0}]))
++    cache = tmp_path/'cache'; cache.mkdir()
++    values = torch.arange(8,dtype=torch.bfloat16).reshape(2,4,1,1,1,1).expand(2,4,2,16,32,32).contiguous()
++    np.save(cache/'episode_000000.npy',values.view(torch.uint16).numpy())
++    manifest = {'spec':cache_spec(d,tmp_path/'vae.ckpt'), 'episodes':{
++        '0':{'file':'episode_000000.npy','source':window_source(d,d.episodes.iloc[0]),'verified':True}}}
++    (cache/'manifest.json').write_text(json.dumps(manifest))
++    return d,cache,values
++
++
++def test_cache_reader_preserves_native_bits_and_rejects_stale_source(tmp_path):
++    d,path,values = make_cache(tmp_path)
++    cache = LeanWindowCache(d,path,tmp_path/'vae.ckpt')
++    got = cache.window(d.episodes.iloc[0],1)
++    torch.testing.assert_close(got['cached_observed_latent'],values[1,0],rtol=0,atol=0)
++    torch.testing.assert_close(got['cached_future_latent'],values[1,1:],rtol=0,atol=0)
++    with pytest.raises(IndexError):
++        cache.window(d.episodes.iloc[0],2)
++    (tmp_path/'data.parquet').write_bytes(b'changed input')
++    with pytest.raises(ValueError, match='stale'):
++        LeanWindowCache(d,path,tmp_path/'vae.ckpt')
++
++
++def test_cache_reader_rejects_wrong_weights_and_temporal_contract(tmp_path):
++    d,path,_ = make_cache(tmp_path)
++    (tmp_path/'vae.ckpt').write_bytes(b'different weights')
++    with pytest.raises(ValueError, match='weights'):
++        LeanWindowCache(d,path,tmp_path/'vae.ckpt')
++    d.pad_tail = False
++    with pytest.raises(ValueError, match='pad-tail'):
++        LeanWindowCache(d,path,tmp_path/'vae.ckpt')
+diff --git a/OpenWAM/tests/test_sparse_current_fill.py b/OpenWAM/tests/test_sparse_current_fill.py
+new file mode 100644
+index 0000000..09bc7da
+--- /dev/null
++++ b/OpenWAM/tests/test_sparse_current_fill.py
+@@ -0,0 +1,122 @@
++"""Current-latent filling is only post-trial visualization, never policy input."""
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++from piper_bench.evaluation.sparse_reconstruction import reconstruct_sparse_future
++from piper_bench.evaluation.prediction_recording import PredictionArchive
++
++
++@pytest.mark.parametrize('keep', [16, 64])
++@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
++def test_patch_scatter_preserves_each_camera_time_and_current_background(keep, dtype):
++    torch.manual_seed(18)
++    current = torch.randn(2, 2, 16, 32, 32).to(dtype)
++    # Distinct indices for each sample, future time and camera; unsorted is legal.
++    indices = torch.stack([torch.randperm(64)[:keep] for _ in range(12)]).reshape(2, 3, 2, keep)
++    patches = torch.randn(2, 3, 2, keep, 256)
++    saved = [x.clone() for x in (current, patches, indices)]
++    actual = reconstruct_sparse_future(current, patches, indices, 4)
++    expected = current.float()[:, None].repeat(1, 3, 1, 1, 1, 1)
++    for b in range(2):
++        for t in range(3):
++            for camera in range(2):
++                for k, index in enumerate(indices[b, t, camera]):
++                    y, x = divmod(int(index), 8)
++                    expected[b,t,camera,:,y*4:y*4+4,x*4:x*4+4] = patches[b,t,camera,k].reshape(16,4,4)
++    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
++    for value, before in zip((current, patches, indices), saved):
++        torch.testing.assert_close(value, before, rtol=0, atol=0)
++
++
++@pytest.mark.parametrize('invalid', ['negative', 'too_large', 'duplicate', 'float_indices', 'width', 'nan', 'empty'])
++def test_invalid_reconstruction_is_rejected(invalid):
++    current = torch.zeros(1, 2, 2, 8, 8)
++    patches = torch.ones(1, 3, 2, 2, 8)
++    indices = torch.tensor([0, 5]).expand(1,3,2,2).clone()
++    if invalid == 'negative': indices[...,0] = -1
++    if invalid == 'too_large': indices[...,0] = 16
++    if invalid == 'duplicate': indices[...,0] = 5
++    if invalid == 'float_indices': indices = indices.float()
++    if invalid == 'width': patches = patches[...,:7]
++    if invalid == 'nan': current[...,0,0] = float('nan')
++    if invalid == 'empty': patches, indices = patches[:,:,:,:0], indices[:,:,:,:0]
++    with pytest.raises(ValueError):
++        reconstruct_sparse_future(current, patches, indices, 2)
++
++
++def request(anchor=9):
++    return dict(record_prediction=dict(session='trial',observation_step=anchor),
++        seed=10000,step=80000,sampling_steps=4,timing=dict(obs_video_time_s=anchor/30))
++
++
++def test_sparse_archive_owns_latents_and_fills_only_when_decoding(monkeypatch):
++    from piper_bench.evaluation import sparse_reconstruction
++    current = torch.arange(1*2*2*8*8).reshape(1,2,2,8,8).float()
++    patches = torch.randn(1,3,2,2,8)
++    # The observation indices intentionally differ from each future selection.
++    indices = torch.tensor([[[[15,14],[13,12]],[[0,1],[2,3]],[[4,5],[6,7]],[[8,9],[10,11]]]])
++    expected = reconstruct_sparse_future(current, patches, indices[:,1:], 2)
++    observed = current.clone()
++    fills = []
++    fill = sparse_reconstruction.reconstruct_sparse_future
++    def tracked(*args):
++        fills.append(True)
++        return fill(*args)
++    monkeypatch.setattr(sparse_reconstruction, 'reconstruct_sparse_future', tracked)
++    class Decoder(torch.nn.Module):
++        training_mode='joint'
++        latent_patch_size=2
++        def __init__(self):
++            super().__init__(); self.weight=torch.nn.Parameter(torch.zeros(1)); self.calls=0
++        def _decode_future(self, current, future):
++            self.calls+=1
++            torch.testing.assert_close(current, observed, rtol=0, atol=0)
++            torch.testing.assert_close(future, expected, rtol=0, atol=0)
++            return future
++    model=Decoder(); archive=PredictionArchive()
++    archive.handle(dict(op='visualization_begin',session='trial'),model)
++    result=dict(observed_latent=current, future_latent_patches=patches,event_token_indices=indices)
++    assert archive.record(request(),result)
++    size=sum(x.numel()*x.element_size() for x in result.values())
++    assert archive.bytes==size and not fills and model.calls==0
++    current.zero_(); patches.zero_(); indices.zero_()  # Later sampler/storage reuse.
++    reply,arrays=archive.handle(dict(op='visualization_decode',session='trial',observation_step=9),model)
++    torch.testing.assert_close(torch.from_numpy(arrays['future_voxel']),expected[0],rtol=0,atol=0)
++    assert reply['prediction_reconstruction']=='current_latent_fill_v1'
++    assert len(fills)==model.calls==1 and archive.bytes==0 and not archive.records
++    archive.handle(dict(op='visualization_end',session='trial'),model)
++
++
++def test_sparse_recording_limit_counts_indices_and_current_latent():
++    result=dict(observed_latent=torch.zeros(1,2,2,8,8),
++        future_latent_patches=torch.zeros(1,3,2,2,8), event_token_indices=torch.zeros(1,4,2,2,dtype=torch.long))
++    size=sum(x.numel()*x.element_size() for x in result.values())
++    archive=PredictionArchive(max_bytes=size-1)
++    archive.handle(dict(op='visualization_begin',session='trial'),None)
++    with pytest.raises(MemoryError):
++        archive.record(request(),result)
++    assert archive.bytes==archive.count==0 and not archive.records
++
++
++def test_record_and_fill_do_not_change_sparse_actions_or_selected_predictions():
++    from tests.test_event_token_pruning import model, batch
++    from openwam.model.architectures.event_token_routing import select_latent_patches
++    torch.set_num_threads(2)
++    torch.manual_seed(21)
++    m=model().eval()
++    x={k:v for k,v in batch().items() if k not in ('action','future_voxel')}
++    opts=dict(horizon=24,num_steps=4,normalizer=SimpleNamespace(denormalize_action=lambda a:a),decode_future=False)
++    bare=m.sample_policy(x,**opts,generator=torch.Generator().manual_seed(32))
++    recorded=m.sample_policy(x,**opts,generator=torch.Generator().manual_seed(32),return_observed_latent=True)
++    for key in ('action','future_latent_patches','event_token_indices'):
++        torch.testing.assert_close(recorded[key],bare[key],rtol=0,atol=0)
++    filled=reconstruct_sparse_future(recorded['observed_latent'],recorded['future_latent_patches'],recorded['event_token_indices'][:,1:],4)
++    torch.testing.assert_close(select_latent_patches(filled,recorded['event_token_indices'][:,1:],4),
++        bare['future_latent_patches'],rtol=0,atol=0)
++    with torch.no_grad():
++        prediction=m._decode_future(recorded['observed_latent'],filled)
++    assert prediction.shape==(1,24,2,2,256,256) and torch.isfinite(prediction).all()
++    after=m.sample_policy(x,**opts,generator=torch.Generator().manual_seed(32))
++    torch.testing.assert_close(after['action'],bare['action'],rtol=0,atol=0)
+diff --git a/benchmark/src/piper_bench/evaluation/arguments.py b/benchmark/src/piper_bench/evaluation/arguments.py
+new file mode 100644
+index 0000000..ab86f63
+--- /dev/null
++++ b/benchmark/src/piper_bench/evaluation/arguments.py
+@@ -0,0 +1,98 @@
++"""Shared evaluation argument definitions; importing help needs only the standard library."""
++from __future__ import annotations
++
++import argparse
++from pathlib import Path
++
++from .rgb_ood import FIXED_MODES
++from ..collection.protocol import COLLECTION_TASKS
++from ..collection.sampling import TASKS as SUITE_TASKS
++from ..protocols.evaluation_protocol import CONDITIONS as SINGLE_CONDITIONS
++from ..protocols.dynamic_evaluation import CONDITIONS as SUITE_CONDITIONS, DEFAULT_CONDITIONS
++from ..protocols.execution import DEFAULT_PROFILE, PROFILES
++from ..protocols.suite import DEFAULT_SUITE
++from ..protocols.ood_protocol import BACKGROUND_VERSION, BACKGROUND_PROFILES
++
++
++SINGLE_TASK_DESCRIPTION = """Closed-loop benchmark evaluation against an independent policy service.
++
++Task definitions are shipped with the suite. A training export may be supplied
++for additional provenance checks, but no model configuration is read here.
++"""
++
++
++def build_parser(app_launcher=None):
++    parser = argparse.ArgumentParser(description=SINGLE_TASK_DESCRIPTION)
++    parser.add_argument("--task", choices=COLLECTION_TASKS, required=True)
++    parser.add_argument("--checkpoint-dir", type=Path, help=argparse.SUPPRESS)
++    parser.add_argument("--suite", default=DEFAULT_SUITE)
++    parser.add_argument("--execution-profile", choices=tuple(PROFILES), default=DEFAULT_PROFILE)
++    parser.add_argument("--background-profile", choices=BACKGROUND_PROFILES, default=BACKGROUND_VERSION)
++    parser.add_argument("--policy-url", help="WebSocket policy endpoint; model runs in its own environment")
++    parser.add_argument("--dataset-dir", type=Path)
++    parser.add_argument("--ready-file", type=Path)
++    parser.add_argument("--output-dir", type=Path)
++    parser.add_argument("--scene-manifest", type=Path, help="Reuse an exact --plan-only JSON scene list")
++    parser.add_argument("--plan-only", action="store_true")
++    parser.add_argument("--resume", action="store_true")
++    parser.add_argument("--condition", choices=SINGLE_CONDITIONS, default="id")
++    parser.add_argument("--policy-mode", choices=("joint", "action_only", "rgb_action", "current_event_action"), default="joint",
++                        help="Legacy server mode; versioned services declare their mode in hello")
++    parser.add_argument("--trials", type=int, default=50)
++    parser.add_argument("--max-steps", type=int, help="Fixed task limit from the selected suite; override only with --interface-only")
++    parser.add_argument("--sampling-steps", type=int, default=4)
++    parser.add_argument("--execution-horizon", "--action-chunk-size", type=int, default=10)
++    parser.add_argument("--min-execution-steps", type=int, default=None,
++                        help="Minimum actions per active continuous plan; 1 restores immediate switching")
++    parser.add_argument("--checkpoint-step", type=int)
++    parser.add_argument("--seed", type=int, default=10000)
++    parser.add_argument("--scene-seed", type=int, default=20280002)
++    parser.add_argument("--decode-predicted-events", action="store_true")
++    parser.add_argument("--record-predictions", action=argparse.BooleanOptionalAction, default=None,
++                        help="Record RGB/event latents and decode used predictions after each trial (default)")
++    parser.add_argument("--predicted-event-threshold", type=float, default=1/30)
++    parser.add_argument("--predicted-event-min-neighbors", type=int, default=2)
++    parser.add_argument("--profile-timing", action=argparse.BooleanOptionalAction, default=True)
++    parser.add_argument("--latency-aware", action=argparse.BooleanOptionalAction, default=True)
++    parser.add_argument("--latency-controller", choices=("serial", "buffered", "continuous"), default=None,
++                        help="continuous keeps inferring and switches after the minimum actions; execution-horizon only controls serial/buffered")
++    parser.add_argument("--pathtracing-spp", type=int)
++    parser.add_argument("--interface-only", action="store_true")
++    parser.add_argument("--rgb-ood-mode", choices=tuple(FIXED_MODES), default="clean",
++                        help="Existing stack RGB-only ablations; not physical lighting/exposure OOD")
++    if app_launcher is None:
++        parser.add_argument("--device", default="cpu")
++        parser.add_argument("--headless", action="store_true")
++        parser.add_argument("--enable_cameras", action="store_true")
++    else:
++        app_launcher.add_app_launcher_args(parser)
++    parser.set_defaults(device="cpu", speed_ood="none", conveyor_speed=None, conveyor_speed_range=None)
++    return parser
++
++
++def suite_parser():
++    p = argparse.ArgumentParser(description='Plan and run the versioned eight-task suite against independent services.')
++    p.add_argument('--output-dir', type=Path, required=True)
++    p.add_argument('--dataset-root', type=Path)
++    endpoints = p.add_mutually_exclusive_group()
++    endpoints.add_argument('--policy-url', help='one multitask policy service')
++    endpoints.add_argument('--policy-map', type=Path, help='JSON mapping task to WebSocket endpoint')
++    p.add_argument('--tasks', nargs='+', choices=SUITE_TASKS, default=list(SUITE_TASKS))
++    p.add_argument('--conditions', nargs='+', choices=SUITE_CONDITIONS, default=list(DEFAULT_CONDITIONS))
++    p.add_argument('--suite', default=DEFAULT_SUITE)
++    p.add_argument('--execution-profile', choices=tuple(PROFILES), default=DEFAULT_PROFILE)
++    p.add_argument('--background-profile', choices=BACKGROUND_PROFILES, default=BACKGROUND_VERSION)
++    p.add_argument('--plan-only', action='store_true')
++    p.add_argument('--preflight', action='store_true', help='validate service contracts and write scenes without a GPU')
++    p.add_argument('--trials', type=int, default=50)
++    p.add_argument('--scene-seed', type=int, default=20280002)
++    p.add_argument('--seed', type=int, default=10000)
++    p.add_argument('--execution-horizon', type=int, default=10)
++    p.add_argument('--min-execution-steps', type=int)
++    p.add_argument('--sampling-steps', type=int, default=4)
++    p.add_argument('--record-predictions', action=argparse.BooleanOptionalAction, default=None)
++    p.add_argument('--latency-controller', choices=('serial', 'buffered', 'continuous'))
++    p.add_argument('--latency-aware', action=argparse.BooleanOptionalAction, default=True)
++    p.add_argument('--interface-only', action='store_true')
++    p.add_argument('--max-steps', type=int)
++    return p
+diff --git a/benchmark/src/piper_bench/evaluation/policy_client.py b/benchmark/src/piper_bench/evaluation/policy_client.py
+index 1c6a918..b82f775 100644
+--- a/benchmark/src/piper_bench/evaluation/policy_client.py
++++ b/benchmark/src/piper_bench/evaluation/policy_client.py
+@@ -132,13 +132,16 @@ def validate_descriptor(hello, args):
+     if any(descriptor.get(key) != value for key, value in expected.items()):
+         raise ValueError("Policy observation/action geometry or timing contract differs")
+     mode = descriptor.get("mode")
+-    if mode not in ("joint", "rgb_action", "action_only"):
++    history_lag = descriptor.get("event_history_steps", 0)
++    if history_lag not in (0, 4) or (history_lag and (mode != "joint" or not args.latency_aware)):
++        raise ValueError("sparse event history requires the continuous-time observation loop")
++    if mode not in ("joint", "rgb_action", "action_only", "current_event_action"):
+         raise ValueError("Unsupported policy input mode")
+     horizon = descriptor.get("action_horizon")
+     if type(horizon) is not int or horizon <= 0 or hello.get("horizon") != horizon:
+         raise ValueError("Invalid policy action horizon")
+     cameras = CAMERAS
+-    if mode == "joint":
++    if mode in ("joint", "current_event_action"):
+         if (descriptor.get("event_time_contract") != EVENT_TIME_CONTRACT
+                 or descriptor.get("voxel_bins") != 1 or descriptor.get("count_clip") != 15):
+             raise ValueError("Policy event representation differs from one-bin/count-clip-15 observations")
+@@ -148,7 +151,8 @@ def validate_descriptor(hello, args):
+             raise ValueError("Unsupported event camera contract")
+         cameras = options[selection]
+         event_horizon = descriptor.get("event_horizon")
+-        if type(event_horizon) is not int or event_horizon <= 0:
++        if (type(event_horizon) is not int or
++                (event_horizon != 0 if mode == "current_event_action" else event_horizon <= 0)):
+             raise ValueError("Invalid event prediction horizon")
+         args.event_prediction_horizon = event_horizon
+     elif descriptor.get("observation_contract") != (RGB_ACTION_CONTRACT if mode == "rgb_action" else OBSERVATION_CONTRACT):
+diff --git a/benchmark/src/piper_bench/evaluation/prediction_recording.py b/benchmark/src/piper_bench/evaluation/prediction_recording.py
+index 38b0fe8..8aa71eb 100644
+--- a/benchmark/src/piper_bench/evaluation/prediction_recording.py
++++ b/benchmark/src/piper_bench/evaluation/prediction_recording.py
+@@ -36,16 +36,20 @@ class PredictionArchive:
+         anchor = spec.get("observation_step")
+         if type(anchor) is not int or anchor < 0 or anchor in self.records:
+             raise ValueError("invalid or duplicate prediction observation step")
+-        tensors = [result[k] for k in ("observed_latent", "future_latent")]
++        sparse = "future_latent_patches" in result
++        keys = (("observed_latent", "future_latent_patches", "event_token_indices") if sparse
++                else ("observed_latent", "future_latent"))
++        tensors = [result[k] for k in keys]
+         size = sum(t.numel() * t.element_size() for t in tensors)
+         if self.bytes + size > self.max_bytes:
+             raise MemoryError("prediction archive exceeds 1 GiB; shorten diagnostic trials or disable recording")
+         # CPU copies own their storage, including when the next CUDA Graph replay
+         # reuses a tensor. Do not retain a GPU tensor across requests.
+-        observed, future = [t.detach().to(device="cpu", copy=True) for t in tensors]
+-        self.records[anchor] = (observed, future, size, dict(
++        latents = {key: t.detach().to(device="cpu", copy=True) for key, t in zip(keys, tensors)}
++        self.records[anchor] = (latents, size, dict(
+             source_observation_step=anchor, seed=request["seed"], checkpoint_step=request["step"],
+-            sampling_steps=request["sampling_steps"], observation_time_s=request["timing"]["obs_video_time_s"]))
++            sampling_steps=request["sampling_steps"], observation_time_s=request["timing"]["obs_video_time_s"],
++            prediction_reconstruction="current_latent_fill_v1" if sparse else "native_dense"))
+         self.bytes += size
+         self.peak_bytes = max(self.peak_bytes, self.bytes)
+         self.count += 1
+@@ -72,12 +76,22 @@ class PredictionArchive:
+         anchor = request.get("observation_step")
+         if type(anchor) is not int or anchor not in self.records:
+             raise ValueError("prediction observation step was not recorded")
+-        observed, future, size, metadata = self.records[anchor]
++        latents, size, metadata = self.records[anchor]
+         device = next(model.parameters()).device
+         started = time.perf_counter()
+         with torch.inference_mode(), torch.autocast(device.type, dtype=torch.bfloat16,
+                                                    enabled=device.type == "cuda"):
+-            prediction = model._decode_future(observed.to(device), future.to(device))[0]
++            observed = latents["observed_latent"].to(device)
++            if "future_latent_patches" in latents:
++                from .sparse_reconstruction import reconstruct_sparse_future
++                patches = latents["future_latent_patches"].to(device)
++                indices = latents["event_token_indices"].to(device)
++                if indices.shape != (patches.shape[0], patches.shape[1] + 1, *patches.shape[2:4]):
++                    raise ValueError("sparse archive must include current and all future token indices")
++                future = reconstruct_sparse_future(observed, patches, indices[:, 1:], model.latent_patch_size)
++            else:
++                future = latents["future_latent"].to(device)
++            prediction = model._decode_future(observed, future)[0]
+         if prediction.ndim != 5 or not torch.isfinite(prediction).all():
+             raise ValueError("invalid post-trial prediction")
+         rgb = model.training_mode == "rgb_action"
+@@ -196,6 +210,8 @@ def append_prediction_video(path, rows, *, ffmpeg, decode, kind, cameras, heartb
+                     plans.append(metadata)
+                     current_anchor = anchor
+                 label = f"obs={anchor} t={step}"
++                if metadata.get("prediction_reconstruction") == "current_latent_fill_v1":
++                    label += " current-fill"
+                 # Short asymmetric event horizons must not repeat their last frame.
+                 if index < len(forecast):
+                     prediction = forecast[index]
+@@ -231,8 +247,18 @@ def finish_recording(args, conn, hello, request, video, rows, heartbeat):
+     from .event_visualization import predicted_event_counts
+
+     kind = "rgb" if args.policy_mode == "rgb_action" else "events"
+-    count = hello.get("rgb_cameras") if kind == "rgb" else hello.get("event_cameras")
+-    cameras = ("cam0", "cam_wrist") if count == 2 else ("cam_wrist",)
++    descriptor = hello.get("policy_descriptor", {})
++    mode = descriptor.get("event_camera_mode")
++    if mode is not None:
++        cameras = {"dual": ("cam0", "cam_wrist"), "global_only": ("cam0",),
++                   "wrist_only": ("cam_wrist",)}[mode]
++        if descriptor.get("event_cameras") != len(cameras):
++            raise ValueError("prediction camera count differs from camera mode")
++    else:
++        count = hello.get("rgb_cameras") if kind == "rgb" else hello.get("event_cameras")
++        if count not in (1, 2):
++            raise ValueError("prediction recording requires an explicit camera count")
++        cameras = ("cam0", "cam_wrist") if count == 2 else ("cam_wrist",)
+     session = args._prediction_session
+
+     def decode(anchor):
+@@ -242,7 +268,7 @@ def finish_recording(args, conn, hello, request, video, rows, heartbeat):
+         value = arrays["future_rgb" if kind == "rgb" else "future_voxel"]
+         if (value.ndim != 5 or value.shape[1:] != (len(cameras), 3 if kind == "rgb" else 2, 256, 256)
+                 or not len(value) or not np.isfinite(value).all()):
+-            raise ValueError("invalid post-trial prediction shape or values")
++            raise ValueError(f"invalid post-trial prediction shape or values: {value.shape}; cameras={cameras}, kind={kind}")
+         if kind == "events":
+             value = predicted_event_counts(value, count_clip=int(hello.get("count_clip", 15)),
+                 occupancy_threshold=args.predicted_event_threshold, min_neighbors=args.predicted_event_min_neighbors)
+@@ -254,6 +280,7 @@ def finish_recording(args, conn, hello, request, video, rows, heartbeat):
+         result = append_prediction_video(video.path, rows, ffmpeg=video.ffmpeg, decode=decode,
+             kind=kind, cameras=cameras, heartbeat=heartbeat)
+         result.update(recording_metadata(args))
++        result["prediction_reconstruction"] = hello.get("policy_descriptor", {}).get("prediction_reconstruction", "native_dense")
+     finally:
+         stats = end_recording(args, conn, request)
+     result.update(stats)
+diff --git a/benchmark/src/piper_bench/evaluation/pruning_history.py b/benchmark/src/piper_bench/evaluation/pruning_history.py
+new file mode 100644
+index 0000000..a6cc69c
+--- /dev/null
++++ b/benchmark/src/piper_bench/evaluation/pruning_history.py
+@@ -0,0 +1,24 @@
++"""Causal event history sampled at every control tick, independent of requests."""
++import numpy as np
++
++
++class EventHistory:
++    def __init__(self, lag=4):
++        if lag != 4:
++            raise ValueError("sparse event policy requires a four-tick history")
++        self.lag = lag
++        self.last_step = -1
++        self.frames = {}
++
++    def observe(self, step, voxel):
++        if step != self.last_step + 1:
++            raise ValueError("event history must receive every control tick, starting at zero")
++        self.frames[step] = np.array(voxel, copy=True)
++        self.last_step = step
++        self.frames.pop(step - self.lag - 1, None)
++
++    def previous(self, step):
++        if step != self.last_step:
++            raise ValueError("history query must match the current observation")
++        previous_step = max(0, step - self.lag)
++        return self.frames[previous_step], step - previous_step, previous_step
+diff --git a/benchmark/src/piper_bench/evaluation/runner.py b/benchmark/src/piper_bench/evaluation/runner.py
+index f8ae7eb..0d51110 100644
+--- a/benchmark/src/piper_bench/evaluation/runner.py
++++ b/benchmark/src/piper_bench/evaluation/runner.py
+@@ -5,7 +5,6 @@ for additional provenance checks, but no model configuration is read here.
+ """
+ from __future__ import annotations
+
+-import argparse
+ import hashlib
+ import json
+ import subprocess
+@@ -17,66 +16,17 @@ from pathlib import Path
+ import numpy as np
+
+ from . import runtime as shared
+-from .rgb_ood import FIXED_MODES, RGBOODConfig, TrialRGBOOD
++from .arguments import build_parser
++from .rgb_ood import RGBOODConfig, TrialRGBOOD
+ from piper_bench.tasks import load_task, register_tasks
+-from piper_bench.collection.protocol import COLLECTION_TASKS as TASKS, source_hashes, write_json
++from piper_bench.collection.protocol import source_hashes, write_json
+ from piper_bench.collection.sampling import VERSION as DYNAMIC_VERSION, VERSIONS as DYNAMIC_VERSIONS
+ from piper_bench.protocols.dynamic_evaluation import step_budget, condition_breakdown, numerical_equal
+ from piper_bench.protocols.evaluation_protocol import (
+-    CONDITIONS, digest, load_scene_manifest, scene_manifest, stable_steps, validate_collection,
++    digest, load_scene_manifest, scene_manifest, stable_steps, validate_collection,
+ )
+-from piper_bench.protocols.execution import DEFAULT_PROFILE, PROFILES, load_execution
+-from piper_bench.protocols.suite import DEFAULT_SUITE, load_suite, load_collection as suite_collection
+-from piper_bench.protocols.ood_protocol import BACKGROUND_VERSION, BACKGROUND_PROFILES
+-
+-
+-def build_parser(app_launcher=None):
+-    parser = argparse.ArgumentParser(description=__doc__)
+-    parser.add_argument("--task", choices=TASKS, required=True)
+-    parser.add_argument("--checkpoint-dir", type=Path, help=argparse.SUPPRESS)
+-    parser.add_argument("--suite", default=DEFAULT_SUITE)
+-    parser.add_argument("--execution-profile", choices=tuple(PROFILES), default=DEFAULT_PROFILE)
+-    parser.add_argument("--background-profile", choices=BACKGROUND_PROFILES, default=BACKGROUND_VERSION)
+-    parser.add_argument("--policy-url", help="WebSocket policy endpoint; model runs in its own environment")
+-    parser.add_argument("--dataset-dir", type=Path)
+-    parser.add_argument("--ready-file", type=Path)
+-    parser.add_argument("--output-dir", type=Path)
+-    parser.add_argument("--scene-manifest", type=Path, help="Reuse an exact --plan-only JSON scene list")
+-    parser.add_argument("--plan-only", action="store_true")
+-    parser.add_argument("--resume", action="store_true")
+-    parser.add_argument("--condition", choices=CONDITIONS, default="id")
+-    parser.add_argument("--policy-mode", choices=("joint", "action_only", "rgb_action"), default="joint",
+-                        help="Legacy server mode; versioned services declare their mode in hello")
+-    parser.add_argument("--trials", type=int, default=50)
+-    parser.add_argument("--max-steps", type=int, help="Fixed task limit from the selected suite; override only with --interface-only")
+-    parser.add_argument("--sampling-steps", type=int, default=4)
+-    parser.add_argument("--execution-horizon", "--action-chunk-size", type=int, default=10)
+-    parser.add_argument("--min-execution-steps", type=int, default=None,
+-                        help="Minimum actions per active continuous plan; 1 restores immediate switching")
+-    parser.add_argument("--checkpoint-step", type=int)
+-    parser.add_argument("--seed", type=int, default=10000)
+-    parser.add_argument("--scene-seed", type=int, default=20280002)
+-    parser.add_argument("--decode-predicted-events", action="store_true")
+-    parser.add_argument("--record-predictions", action=argparse.BooleanOptionalAction, default=None,
+-                        help="Record RGB/event latents and decode used predictions after each trial (default)")
+-    parser.add_argument("--predicted-event-threshold", type=float, default=1/30)
+-    parser.add_argument("--predicted-event-min-neighbors", type=int, default=2)
+-    parser.add_argument("--profile-timing", action=argparse.BooleanOptionalAction, default=True)
+-    parser.add_argument("--latency-aware", action=argparse.BooleanOptionalAction, default=True)
+-    parser.add_argument("--latency-controller", choices=("serial", "buffered", "continuous"), default=None,
+-                        help="continuous keeps inferring and switches after the minimum actions; execution-horizon only controls serial/buffered")
+-    parser.add_argument("--pathtracing-spp", type=int)
+-    parser.add_argument("--interface-only", action="store_true")
+-    parser.add_argument("--rgb-ood-mode", choices=tuple(FIXED_MODES), default="clean",
+-                        help="Existing stack RGB-only ablations; not physical lighting/exposure OOD")
+-    if app_launcher is None:
+-        parser.add_argument("--device", default="cpu")
+-        parser.add_argument("--headless", action="store_true")
+-        parser.add_argument("--enable_cameras", action="store_true")
+-    else:
+-        app_launcher.add_app_launcher_args(parser)
+-    parser.set_defaults(device="cpu", speed_ood="none", conveyor_speed=None, conveyor_speed_range=None)
+-    return parser
++from piper_bench.protocols.execution import load_execution
++from piper_bench.protocols.suite import load_suite, load_collection as suite_collection
+
+
+ def load_settings(args):
+@@ -253,8 +203,20 @@ def verify_policy_data(descriptor, task, dataset, suite):
+     result = dict(scope="collection_metadata", collection_file_sha256=raw_hash,
+                   policy_reference_present=bool(expected), status="not_provided")
+     if expected:
+-        if expected.get("collection_sha256") != raw_hash:
+-            raise ValueError("Policy training collection metadata differs from the selected task suite/export")
++        file_hashes = expected.get("metadata_file_sha256")
++        if file_hashes is not None:
++            if dataset is None:
++                raise ValueError("Policy requires training source metadata; supply --dataset-dir")
++            if set(file_hashes) != {"info.json", "ewm_normalization_stats.json"}:
++                raise ValueError("Unsupported policy training source metadata files")
++            for name, expected_hash in file_hashes.items():
++                actual_hash = hashlib.sha256((dataset / "meta" / name).read_bytes()).hexdigest()
++                if actual_hash != expected_hash:
++                    raise ValueError(f"Policy training source metadata differs: {name}")
++            result.update(scope="training_info_and_normalization_metadata", metadata_file_sha256=file_hashes)
++        if "collection_sha256" in expected or file_hashes is None:
++            if expected.get("collection_sha256") != raw_hash:
++                raise ValueError("Policy training collection metadata differs from the selected task suite/export")
+         result["status"] = "verified"
+         if "metadata_identity" in expected:
+             if dataset is None:
+@@ -294,7 +256,7 @@ def run(args, dataset, collection, cfg, scenes):
+     heartbeat = output / "progress.heartbeat"
+     heartbeat.touch()
+     shared.configure_renderer(collection["pathtracing_spp"])
+-    register_tasks()
++    register_tasks((args.task,))
+     dynamic = collection["version"] in DYNAMIC_VERSIONS
+     calibration = collection["camera"]
+     if args.task.startswith("tennis_"):
+@@ -373,7 +335,7 @@ def run(args, dataset, collection, cfg, scenes):
+                 inference_settings=dict(sampling_steps=args.sampling_steps,
+                                         optimization=hello.get("optimization", {}),
+                                         formal_configuration_matches=formal_inference_settings(hello)),
+-                training_mode=args.policy_mode, event_input=args.policy_mode == "joint",
++                training_mode=args.policy_mode, event_input=args.policy_mode in ("joint", "current_event_action"),
+                 event_time_contract=shared.EVENT_TIME_CONTRACT, observation_row_offset=0,
+                 latency_aware=args.latency_aware, latency_controller=args.latency_controller,
+                 **({"min_execution_steps": args.min_execution_steps}
+diff --git a/benchmark/src/piper_bench/evaluation/runtime.py b/benchmark/src/piper_bench/evaluation/runtime.py
+index 0ee2ecf..c1f023a 100644
+--- a/benchmark/src/piper_bench/evaluation/runtime.py
++++ b/benchmark/src/piper_bench/evaluation/runtime.py
+@@ -37,9 +37,20 @@ def run_latency_loop(args, runtime, dvs, conn, hello, checkpoint_step, event_cam
+     if capture is None:
+         raise ValueError("A task capture callback is required")
+     stable_steps = (lambda runtime: runtime.tracker.steps) if stable_steps is None else stable_steps
++    from .pruning_history import EventHistory
++    history_lag = hello.get("policy_descriptor", {}).get("event_history_steps", 0)
++    history = EventHistory(history_lag) if history_lag else None
++    history_requests = []
+
+     def predict(copied, step, horizon):
+         started = time.perf_counter()
++        arrays = {key: copied[key] for key in ("obs_video", "obs_voxel", "proprio")}
++        history_header = {}
++        if history is not None:
++            previous, delta, previous_step = history.previous(step)
++            arrays["pruning_prev_voxel"] = previous
++            history_header = dict(pruning_history_steps=delta, pruning_prev_observation_step=previous_step)
++            history_requests.append(dict(observation_step=step, **history_header))
+         reply, values = policy_request(conn, args, dict(
+             op="predict", step=checkpoint_step, seed=args.seed + trial * args.max_steps + step,
+             sampling_steps=args.sampling_steps, action_chunk_size=horizon,
+@@ -47,7 +58,8 @@ def run_latency_loop(args, runtime, dvs, conn, hello, checkpoint_step, event_cam
+             observation_row_offset=0, raw_observation=True, timing=copied["timing"],
+             decode_future_events=args.decode_predicted_events,
+             defer_visualization=True,
+-        ), {key: copied[key] for key in ("obs_video", "obs_voxel", "proprio")})
++            **history_header,
++        ), arrays)
+         action_options = argparse.Namespace(**vars(args))
+         action_options.decode_predicted_events = False
+         actions, predicted, inference_seconds = validate_reply(
+@@ -91,6 +103,8 @@ def run_latency_loop(args, runtime, dvs, conn, hello, checkpoint_step, event_cam
+     success, reason, step = False, None, 0
+     try:
+         while step < args.max_steps:
++            if history is not None:
++                history.observe(step, obs["obs_voxel"])
+             stream.ensure_request(obs, step)
+             decision = stream.decision(step)
+             # A zero-latency request created on this tick can replace a plan
+@@ -159,6 +173,8 @@ def run_latency_loop(args, runtime, dvs, conn, hello, checkpoint_step, event_cam
+                   buffer_underflow_steps=getattr(stream, "underflow_steps", 0),
+                   inference_requests=[{key: value for key, value in request.items()
+                                        if key not in ("submitted_at", "received_at")} for request in stream.requests])
++    if history is not None:
++        timing["event_pruning_history"] = dict(lag=history_lag, requests=history_requests)
+     return (obs, success, reason, step, len(stream.requests),
+             [request["inference_seconds"] for request in stream.requests],
+             [request["round_trip_seconds"] for request in stream.requests], timing)
+@@ -206,7 +222,7 @@ def validate_args(args):
+         args.latency_controller = profile.latency_controller
+     if args.latency_controller == "continuous" and not args.latency_aware:
+         raise ValueError("Continuous control requires --latency-aware")
+-    if args.policy_mode not in ("joint", "action_only", "rgb_action"):
++    if args.policy_mode not in ("joint", "action_only", "rgb_action", "current_event_action"):
+         raise ValueError("Unsupported conveyor policy mode")
+     if args.policy_mode in ("action_only", "rgb_action") and args.decode_predicted_events:
+         raise ValueError("RGB/state-only policies do not predict events")
+diff --git a/benchmark/src/piper_bench/evaluation/sparse_reconstruction.py b/benchmark/src/piper_bench/evaluation/sparse_reconstruction.py
+new file mode 100644
+index 0000000..50aeec0
+--- /dev/null
++++ b/benchmark/src/piper_bench/evaluation/sparse_reconstruction.py
+@@ -0,0 +1,37 @@
++"""Post-trial visualization: predicted patches over the current latent grid."""
++
++
++def reconstruct_sparse_future(observed, patches, indices, patch_size):
++    """Use original spatial indices independently for every time/camera/sample.
++
++    observed: [B,camera,C,H,W], patches: [B,T,camera,K,C*p*p],
++    indices: [B,T,camera,K]. This function is never part of the flow sampler.
++    """
++    import torch
++
++    if type(patch_size) is not int or patch_size <= 0 or observed.ndim != 5 or patches.ndim != 5:
++        raise ValueError('invalid sparse reconstruction geometry')
++    b, cameras, channels, height, width = observed.shape
++    p = patch_size
++    if height % p or width % p:
++        raise ValueError('latent dimensions must divide by patch size')
++    gh, gw = height // p, width // p
++    if (patches.shape[0] != b or patches.shape[2] != cameras or patches.shape[1] <= 0
++            or not 0 < patches.shape[3] <= gh * gw or patches.shape[4] != channels * p * p
++            or indices.shape != patches.shape[:-1] or indices.dtype != torch.long):
++        raise ValueError('sparse patch/index geometry differs from current latent')
++    if not (observed.device == patches.device == indices.device):
++        raise ValueError('sparse reconstruction tensors must share a device')
++    if (not observed.is_floating_point() or not patches.is_floating_point()
++            or not torch.isfinite(observed).all() or not torch.isfinite(patches).all()):
++        raise ValueError('sparse reconstruction requires finite floating latents')
++    if ((indices < 0).any() or (indices >= gh * gw).any()
++            or (indices.sort(-1).values.diff(dim=-1) == 0).any()):
++        raise ValueError('sparse indices must be unique and within the latent grid')
++    times = patches.shape[1]
++    current = observed.to(dtype=patches.dtype).reshape(b, cameras, channels, gh, p, gw, p)
++    current = current.permute(0, 1, 3, 5, 2, 4, 6).reshape(b, cameras, gh * gw, channels * p * p)
++    future = current[:, None].expand(b, times, cameras, gh * gw, channels * p * p).clone()
++    future.scatter_(3, indices[..., None].expand_as(patches), patches)
++    return future.reshape(b, times, cameras, gh, gw, channels, p, p).permute(
++        0, 1, 2, 5, 3, 6, 4, 7).reshape(b, times, cameras, channels, height, width)
+diff --git a/benchmark/src/piper_bench/tasks/__init__.py b/benchmark/src/piper_bench/tasks/__init__.py
+index 461f390..1c24670 100644
+--- a/benchmark/src/piper_bench/tasks/__init__.py
++++ b/benchmark/src/piper_bench/tasks/__init__.py
+@@ -26,11 +26,11 @@ def load_task(name):
+     return import_module(module)
+
+
+-def register_tasks():
++def register_tasks(names=None):
+     """Register fully qualified Gym config entry points, without constructing scenes."""
+     import gymnasium as gym
+
+-    for name in TASK_MODULES:
++    for name in TASK_MODULES if names is None else names:
+         task = load_task(name)
+         if task.TASK not in gym.registry:
+             gym.register(
+diff --git a/policies/src/piper_policies/contract.py b/policies/src/piper_policies/contract.py
+index aa0ee3b..b58f9ef 100644
+--- a/policies/src/piper_policies/contract.py
++++ b/policies/src/piper_policies/contract.py
+@@ -25,6 +25,8 @@ class Observation:
+     sampling_steps: int
+     chunk_size: int
+     timing: dict
++    previous_voxel: np.ndarray | None = None
++    history_steps: int = 0
+
+
+ def validate_request(request, arrays, descriptor):
+@@ -36,12 +38,17 @@ def validate_request(request, arrays, descriptor):
+         raise ValueError("use post-trial visualization; inline future decoding is unsupported")
+     if request.get("step", descriptor["checkpoint_step"]) != descriptor["checkpoint_step"]:
+         raise ValueError("checkpoint step differs; start a separate service for each checkpoint")
+-    events = descriptor["mode"] == "joint"
++    events = descriptor["mode"] in ("joint", "current_event_action")
+     key = "event_time_contract" if events else "observation_contract"
+     expected = descriptor[key]
+     if request.get(key) != expected:
+         raise ValueError(f"{key} differs: expected {expected}")
+     expected_keys = {"obs_video", "proprio"} | ({"obs_voxel"} if events else set())
++    history_lag = descriptor.get("event_history_steps", 0)
++    if history_lag not in (0, 4) or (history_lag and not events):
++        raise ValueError("unsupported event history contract")
++    if history_lag:
++        expected_keys.add("pruning_prev_voxel")
+     if set(arrays) != expected_keys:
+         raise ValueError(f"observation arrays must be exactly {sorted(expected_keys)}")
+
+@@ -93,7 +100,18 @@ def validate_request(request, arrays, descriptor):
+         raise ValueError("prompt must be a nonempty instruction")
+     if request.get("record_prediction") is not None and not descriptor["post_trial_visualization_supported"]:
+         raise ValueError("this policy does not support prediction recording")
+-    return Observation(video, proprio, voxel, prompt, time_s, step, seed, sampling_steps, chunk, dict(timing))
++    previous_voxel, history_steps = None, 0
++    if history_lag:
++        history_steps = request.get("pruning_history_steps")
++        previous_step = request.get("pruning_prev_observation_step")
++        if (step is None or type(history_steps) is not int or history_steps != min(step, history_lag)
++                or type(previous_step) is not int or previous_step != step - history_steps):
++            raise ValueError("pruning history must be exactly max(0, observation_step - 4)")
++        previous_voxel = array("pruning_prev_voxel", voxel.shape, np.dtype("float32"))
++        if np.any(previous_voxel < 0) or (step == 0 and not np.array_equal(previous_voxel, voxel)):
++            raise ValueError("invalid raw event history or episode-start padding")
++    return Observation(video, proprio, voxel, prompt, time_s, step, seed, sampling_steps, chunk, dict(timing),
++                       previous_voxel, history_steps)
+
+
+ def action_reply(actions, observation, descriptor, inference_seconds, **metadata):
+diff --git a/policies/src/piper_policies/ewm/adapter.py b/policies/src/piper_policies/ewm/adapter.py
+index 5ff38e6..b2b72a0 100644
+--- a/policies/src/piper_policies/ewm/adapter.py
++++ b/policies/src/piper_policies/ewm/adapter.py
+@@ -28,11 +28,13 @@ class EWMPolicy:
+         self.archive = PredictionArchive()
+         self.cache_context_kv = cache_context_kv
+         d = self.descriptor
++        if getattr(self.model, "event_token_keep", None) != d.get("event_token_keep"):
++            raise ValueError("checkpoint payload and config token pruning differ")
+         if "step" in payload and int(payload["step"]) != d["checkpoint_step"]:
+             raise ValueError("checkpoint payload and filename step differ")
+         if int(payload["horizon"]) != d["action_horizon"] or self.model.training_mode != d["mode"]:
+             raise ValueError("policy payload and training config horizon/mode differ")
+-        if d["mode"] != "action_only":
++        if d["mode"] not in ("action_only", "current_event_action"):
+             if self.model.event_prediction_horizon(d["action_horizon"]) != d["event_horizon"]:
+                 raise ValueError("policy payload and training config event horizon differ")
+             for section in (cfg.model, cfg.dataloader):
+@@ -41,7 +43,7 @@ class EWMPolicy:
+                     raise ValueError("training loader and model prediction horizons differ")
+             if self.model.event_camera_mode != d["event_camera_mode"]:
+                 raise ValueError("policy payload and config camera mode differ")
+-        if d["mode"] == "joint":
++        if d["mode"] in ("joint", "current_event_action"):
+             if (self.model.voxel_bins != d["voxel_bins"] or int(cfg.dataloader.voxel_bins) != d["voxel_bins"]
+                     or float(cfg.dataloader.count_clip) != d["count_clip"]
+                     or cfg.dataloader.event_camera_mode != d["event_camera_mode"]):
+@@ -65,6 +67,9 @@ class EWMPolicy:
+                      prompt=[obs.prompt])
+         if obs.voxel is not None:
+             batch["obs_voxel"] = self.normalizer.normalize_voxel(torch.as_tensor(obs.voxel))[None].to(self.device)
++        if obs.previous_voxel is not None:
++            batch["pruning_prev_voxel"] = self.normalizer.normalize_voxel(torch.as_tensor(obs.previous_voxel))[None].to(self.device)
++            batch["pruning_history_steps"] = torch.tensor([obs.history_steps], dtype=torch.long, device=self.device)
+         if self.descriptor["mode"] == "rgb_action":
+             views = {"dual": slice(None), "wrist_only": slice(1, 2), "global_only": slice(0, 1)}
+             batch["obs_rgb"] = batch["obs_video"][:, views[self.descriptor["event_camera_mode"]]]
+diff --git a/policies/src/piper_policies/ewm/optimization.py b/policies/src/piper_policies/ewm/optimization.py
+index cfbc8a6..b555c98 100644
+--- a/policies/src/piper_policies/ewm/optimization.py
++++ b/policies/src/piper_policies/ewm/optimization.py
+@@ -20,8 +20,11 @@ def prepare_inference(policy, *, compile_core=False, compile_mode="default", cud
+     model, d = policy.model, policy.descriptor
+     batch = dict(obs_video=torch.zeros((1, 2, 3, 256, 256), device=policy.device, dtype=torch.uint8),
+                  proprio=torch.zeros((1, 8), device=policy.device), prompt=[warmup_prompt])
+-    if d["mode"] == "joint":
++    if d["mode"] in ("joint", "current_event_action"):
+         batch["obs_voxel"] = torch.zeros((1, d["event_cameras"], 2*d["voxel_bins"], 256, 256), device=policy.device)
++        if d.get("event_history_steps"):
++            batch["pruning_prev_voxel"] = batch["obs_voxel"].clone()
++            batch["pruning_history_steps"] = torch.zeros(1, dtype=torch.long, device=policy.device)
+     elif d["mode"] == "rgb_action":
+         views = {"dual": slice(None), "wrist_only": slice(1, 2), "global_only": slice(0, 1)}
+         batch["obs_rgb"] = batch["obs_video"][:, views[d["event_camera_mode"]]]
+diff --git a/policies/src/piper_policies/metadata.py b/policies/src/piper_policies/metadata.py
+index 956a736..7d8d530 100644
+--- a/policies/src/piper_policies/metadata.py
++++ b/policies/src/piper_policies/metadata.py
+@@ -37,7 +37,8 @@ def implementation_identity(family):
+                     "model/architectures/temporal*.py", "dataloader/ewm_normalizer.py",
+                     "model/text_encoder/t5_small.py", "model/video_backbone/encoder/dinov3.py",
+                     "model/action_backbone/components.py", "model/action_backbone/separate_action_dit.py",
+-                    "model/architectures/event_codec.py", "model/video_backbone/cosmos_predict25/scheduler.py"),
++                    "model/architectures/current_event_action.py", "model/architectures/event_codec.py", "model/architectures/event_token_routing.py",
++                    "model/video_backbone/cosmos_predict25/scheduler.py"),
+             "openwam": ("deploy/engine.py", "deploy/model_loader.py", "deploy/denoise_schedule.py",
+                         "model/architectures/dual_system/*.py", "dataloader/transforms/normalize.py",
+                         "model/video_backbone/wan/*.py"),
+@@ -110,7 +111,8 @@ def validate_training_contract(cfg, *, task=None, policy_mode=None):
+     if task is not None and tasks is not None and task not in tasks:
+         raise ValueError("evaluation task is not present in the checkpoint training tasks")
+     dtype = OmegaConf.select(cfg, "dataloader.type")
+-    allowed = {"action_only": {"ewm_piper_action_only", "ewm_piper_multitask_action_only"},
++    allowed = {"current_event_action": {"ewm_piper_multitask_current_event_action"},
++               "action_only": {"ewm_piper_action_only", "ewm_piper_multitask_action_only"},
+                "rgb_action": {"ewm_piper_rgb_action", "ewm_piper_multitask_rgb_action"}}
+     if mode in allowed and dtype is not None and dtype not in allowed[mode]:
+         raise ValueError("checkpoint loader differs from the RGB/state training contract")
+@@ -132,7 +134,7 @@ def load_metadata(directory, family="ewm", *, checkpoint=None, checkpoint_step=N
+         raise FileNotFoundError(f"normalization must accompany the model: {stats_path}; use --normalization")
+     select = lambda key, default=None: OmegaConf.select(cfg, key, default=default)
+     mode = validate_training_contract(cfg) if family == "ewm" else "rgb_action"
+-    if mode not in {"joint", "rgb_action", "action_only"}:
++    if mode not in {"joint", "rgb_action", "action_only", "current_event_action"}:
+         raise ValueError(f"unsupported action policy mode {mode}")
+     if family == "ewm":
+         horizon = int(select("dataloader.chunk_size"))
+@@ -142,19 +144,43 @@ def load_metadata(directory, family="ewm", *, checkpoint=None, checkpoint_step=N
+         raise ValueError("policy needs a positive horizon and current observations")
+     event_horizon = select("model.event_horizon") if family == "ewm" else None
+     event_horizon = horizon if event_horizon is None else int(event_horizon)
++    if mode == "current_event_action":
++        event_horizon = 0
+     camera_mode = str(select("model.event_camera_mode", "dual")) if family == "ewm" else "dual"
+     if camera_mode not in {"dual", "global_only", "wrist_only"}:
+         raise ValueError("unsupported policy camera selection")
+     stats = json.loads(stats_path.read_text()) if family == "ewm" else {}
+     training_data = {}
+-    for task, source in stats.get("sources", {}).items():
+-        training_data[task] = {k: source[k] for k in ("collection_sha256", "episodes", "frames", "windows") if k in source}
+-        if "input_signature" in source:
+-            training_data[task]["legacy_input_signature"] = source["input_signature"]
++    if stats.get("source_stats") == "eight_dynamic_pooled_raw_train_rows":
++        # Cached multitask training stores relative file fingerprints, whereas
++        # older normalizers store a dictionary keyed directly by task.
++        tasks = stats.get("tasks", [])
++        if not tasks or len(set(tasks)) != len(tasks):
++            raise ValueError("pooled normalization needs distinct training tasks")
++        for task in tasks:
++            hashes = {}
++            for name in ("info.json", "ewm_normalization_stats.json"):
++                value = stats.get("sources", {}).get(f"datasets/piper_{task}/meta/{name}")
++                if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
++                    raise ValueError(f"missing/invalid pooled training metadata SHA256: {task}/{name}")
++                hashes[name] = value
++            training_data[task] = {"metadata_file_sha256": hashes}
++    else:
++        for task, source in stats.get("sources", {}).items():
++            if not isinstance(source, dict):
++                raise ValueError("unsupported normalization source metadata format")
++            training_data[task] = {k: source[k] for k in ("collection_sha256", "episodes", "frames", "windows") if k in source}
++            if "input_signature" in source:
++                training_data[task]["legacy_input_signature"] = source["input_signature"]
+     manifest = directory / "training_data_manifest.json"
+     if manifest.exists():
+         training_data = {"manifest": json.loads(manifest.read_text()), "manifest_sha256": file_sha256(manifest)}
+     source_sha256, source_files = implementation_identity(family)
++    token_keep = select("model.event_token_keep") if family == "ewm" else None
++    sparse = token_keep is not None
++    router = select("model.event_token_router") if sparse else None
++    if sparse and (mode != "joint" or token_keep != 16 or router != "causal_motion_v1"):
++        raise ValueError("unsupported sparse event policy contract")
+     descriptor = dict(
+         version=VERSION, family=family, mode=mode, action_horizon=horizon, event_horizon=event_horizon,
+         action_dim=7, state_dim=8, control_hz=30, action_contract=ACTION_CONTRACT,
+@@ -163,12 +189,14 @@ def load_metadata(directory, family="ewm", *, checkpoint=None, checkpoint_step=N
+         voxel_bins=int(stats.get("voxel", {}).get("num_bins", select("model.voxel_bins", 1))),
+         count_clip=float(stats.get("voxel", {}).get("count_clip", 15)),
+         observation_contract=RGB_LATENT_CONTRACT if mode == "rgb_action" else RGB_CONTRACT,
+-        event_time_contract=EVENT_CONTRACT if mode == "joint" else None,
++        event_time_contract=EVENT_CONTRACT if mode in ("joint", "current_event_action") else None,
+         prediction_kind=("events" if mode == "joint" else "rgb" if mode == "rgb_action" else None) if family == "ewm" else None,
++        prediction_reconstruction="current_latent_fill_v1" if sparse else "native_dense",
++        event_token_keep=token_keep, event_token_router=router, event_history_steps=4 if sparse else 0,
+         source_sha256=source_sha256, source_files_sha256=source_files,
+         checkpoint_step=step, checkpoint_sha256=file_sha256(path),
+         config_sha256=file_sha256(config_path), normalization_sha256=file_sha256(stats_path),
+-        training_data=training_data, post_trial_visualization_supported=family == "ewm" and mode != "action_only",
++        training_data=training_data, post_trial_visualization_supported=family == "ewm" and mode in ("joint", "rgb_action"),
+         training_observation_row_offset=0, inference_observation_row_offset=0,
+     )
+     if family == "openwam":
+@@ -184,7 +212,10 @@ def load_metadata(directory, family="ewm", *, checkpoint=None, checkpoint_step=N
+
+ def hello_metadata(descriptor, optimization=None):
+     # Keep old wire clients operational; canonical clients only read descriptor.
++    visualization = ({"rgb_cameras": descriptor["event_cameras"]}
++                     if descriptor["mode"] == "rgb_action" else {})
+     return {**descriptor, "policy_descriptor": descriptor, "training_mode": descriptor["mode"],
++            **visualization,
+             "horizon": descriptor["action_horizon"],
+             "checkpoints": [descriptor["checkpoint_step"]], "deferred_visualization_supported": False,
+             **(optimization or {}), "optimization": optimization or {}}
+diff --git a/scripts/eval_piper_final.py b/scripts/eval_piper_final.py
+index 42a9e3a..893c5ae 100644
+--- a/scripts/eval_piper_final.py
++++ b/scripts/eval_piper_final.py
+@@ -18,6 +18,9 @@ def parser():
+     p.add_argument("--checkpoint-step", type=int, default=80000)
+     p.add_argument("--output-dir", type=Path, required=True)
+     p.add_argument("--dataset-root", type=Path, default=ROOT / "datasets")
++    p.add_argument("--pretrained-root", type=Path, help="Relocate frozen encoders without rewriting the checkpoint")
++    p.add_argument("--project-root", type=Path, help="Resolve relative model resource paths")
++    p.add_argument("--path-map", action="append", default=[], metavar="OLD_ROOT=NEW_ROOT")
+     p.add_argument("--conditions", nargs="+", choices=CONDITIONS, default=["id"])
+     mode = p.add_mutually_exclusive_group()
+     mode.add_argument("--dry-run", action="store_true",
+@@ -50,6 +53,12 @@ def build_command(args, profile, mode):
+                "--dataset-root", str(args.dataset_root.expanduser().resolve()),
+                "--output-dir", str(args.output_dir.expanduser().resolve()),
+                "--conditions", *args.conditions, "--tasks", *profile["tasks"]]
++    for option in ("pretrained_root", "project_root"):
++        value = getattr(args, option)
++        if value is not None:
++            command.extend(["--" + option.replace("_", "-"), str(value.expanduser().resolve())])
++    for mapping in args.path_map:
++        command.extend(["--path-map", mapping])
+     for option in ("trials", "seed", "scene_seed", "sampling_steps", "latency_controller",
+                    "min_execution_steps", "execution_horizon"):
+         command.extend(["--" + option.replace("_", "-"), str(profile[option])])
+@@ -90,6 +99,9 @@ def main(argv=None):
+     profile = json.loads(PROFILE.read_text())
+     try:
+         mode = checkpoint_mode(args.checkpoint_dir.expanduser().resolve())
++        from omegaconf import OmegaConf
++        config = OmegaConf.load(args.checkpoint_dir.expanduser().resolve() / "config.yaml")
++        args.sparse_policy = config.model.get("event_token_keep") is not None
+         command = build_command(args, profile, mode)
+     except (OSError, ValueError, KeyError) as exc:
+         p.error(str(exc))
+@@ -101,6 +113,8 @@ def main(argv=None):
+                   environment=profile["environment"],
+                   prediction_decode_phase=profile["prediction_decode_phase"]
+                   if profile["record_predictions"][mode] else "disabled",
++                  sparse_policy=args.sparse_policy,
++                  prediction_reconstruction="current_latent_fill_v1" if args.sparse_policy else "native_dense",
+                   prediction_decode_in_equivalent_latency=profile["prediction_decode_in_equivalent_latency"])
+     print(json.dumps(report, indent=2), flush=True)
+     if args.dry_run:
+diff --git a/scripts/eval_profiles/piper_eight_final.json b/scripts/eval_profiles/piper_eight_final.json
+index 8584018..111123f 100644
+--- a/scripts/eval_profiles/piper_eight_final.json
++++ b/scripts/eval_profiles/piper_eight_final.json
+@@ -21,7 +21,8 @@
+   "record_predictions": {
+     "action_only": false,
+     "joint": true,
+-    "rgb_action": true
++    "rgb_action": true,
++    "current_event_action": false
+   },
+   "prediction_decode_phase": "post_trial",
+   "prediction_decode_in_equivalent_latency": false,
