@@ -26,11 +26,11 @@ def load_task(name):
     return import_module(module)
 
 
-def register_tasks():
+def register_tasks(names=None):
     """Register fully qualified Gym config entry points, without constructing scenes."""
     import gymnasium as gym
 
-    for name in TASK_MODULES:
+    for name in TASK_MODULES if names is None else names:
         task = load_task(name)
         if task.TASK not in gym.registry:
             gym.register(

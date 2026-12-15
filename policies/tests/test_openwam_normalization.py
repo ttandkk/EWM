@@ -16,6 +16,15 @@ def payload():
     return np.load(FIXTURE, allow_pickle=True).item()
 
 
+def test_openwam_resources_ignore_training_only_interpolation():
+    from piper_policies.resources import ResourceResolver
+    cfg = OmegaConf.create({"project": {"output_dir": "${training_only_clock:date}"},
+                            "root": "/weights", "model": {"video_backbone": {"model_path": "${root}/Wan"}}})
+    relocated = ResourceResolver().config(cfg, "openwam")
+    assert relocated.model.video_backbone.model_path == "/weights/Wan"
+    assert OmegaConf.is_interpolation(cfg.model.video_backbone, "model_path")
+
+
 @pytest.mark.parametrize('canonical', [False, True])
 def test_public_adapter_keeps_physical_state_and_action_scales(tmp_path, monkeypatch, canonical):
     from openwam.deploy import model_loader

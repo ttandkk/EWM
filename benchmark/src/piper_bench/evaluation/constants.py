@@ -1,5 +1,8 @@
 """Versioned sensor/action clock shared by policy clients and controllers."""
 CONTROL_HZ = 30
+EVENT_INPUT_MODES = ("joint", "rgb_action_event", "rgb_diff_action")
+PREDICTION_KINDS = {"joint": "events", "rgb_action": "rgb", "rgb_action_event": "rgb",
+                    "rgb_diff_action": "rgb_diff", "action_only": None}
 CAMERAS = ("cam0", "cam_wrist")
 WARP = 8
 RESET_WARMUP_STEPS = 60

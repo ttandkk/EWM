@@ -8,7 +8,7 @@ import tempfile
 import numpy as np
 
 
-def normalization_payload(path):
+def normalization_payload(path, *, alpha=False):
     source = Path(path).read_bytes()
     raw = np.load(io.BytesIO(source), allow_pickle=True).item()
     if not isinstance(raw, dict):
@@ -20,7 +20,12 @@ def normalization_payload(path):
     else:
         raise ValueError('Unknown Piper OpenWAM normalization schema; expected eef plus state or eef_state')
     required, optional = {'min', 'max', 'mean', 'std'}, {'q01', 'q99'}
-    for name, size in (('eef', 7), (state_key, 8)):
+    if alpha:
+        if mapping:
+            raise ValueError('Piper alpha requires native eef and eef_state statistics')
+        schema = 'piper_alpha_eef10_v1'
+    action_dim, state_dim = (10, 10) if alpha else (7, 8)
+    for name, size in (('eef', action_dim), (state_key, state_dim)):
         block = raw[name]
         if (not isinstance(block, dict) or not required <= set(block)
                 or set(block) - required - optional or bool('q01' in block) != bool('q99' in block)):
@@ -29,6 +34,9 @@ def normalization_payload(path):
             array = np.asarray(value)
             if array.shape != (size,) or array.dtype.kind not in 'fiu' or not np.isfinite(array).all():
                 raise ValueError(f'{name}.{key} must contain finite {size}D statistics')
+        if alpha and (np.any(np.asarray(block['min'])[3:10] != -1) or
+                      np.any(np.asarray(block['max'])[3:10] != 1)):
+            raise ValueError("Piper alpha expects identity rotation and gripper bounds")
     effective = source
     if mapping:
         canonical = {'eef': raw['eef'], 'eef_state': raw['state']}
@@ -42,7 +50,7 @@ def normalization_payload(path):
                 if (original.shape != exported.shape or original.dtype != exported.dtype
                         or not np.array_equal(original, exported)):
                     raise ValueError('Normalization statistics changed during schema translation')
-    summary = dict(source_schema=schema, mapping=mapping, action_dim=7, state_dim=8,
+    summary = dict(source_schema=schema, mapping=mapping, action_dim=action_dim, state_dim=state_dim,
                    source_sha256=hashlib.sha256(source).hexdigest(),
                    effective_sha256=hashlib.sha256(effective).hexdigest())
     return summary, effective
@@ -52,7 +60,7 @@ def normalization_payload(path):
 def native_statistics_directory(path, expected):
     """Keep translated files alive until the native factory has read its arrays."""
     path = Path(path)
-    summary, payload = normalization_payload(path)
+    summary, payload = normalization_payload(path, alpha=expected.get("source_schema") == "piper_alpha_eef10_v1")
     if summary != expected:
         raise ValueError('Normalization statistics differ from the described policy')
     if not summary['mapping']:

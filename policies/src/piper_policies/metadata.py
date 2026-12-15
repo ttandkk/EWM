@@ -9,6 +9,7 @@ from pathlib import Path
 
 from omegaconf import OmegaConf
 
+from .contract import EVENT_INPUT_MODES, PREDICTION_KINDS
 from .contract import ACTION_CONTRACT, EVENT_CONTRACT, RGB_CONTRACT, RGB_LATENT_CONTRACT, VERSION
 
 
@@ -33,14 +34,15 @@ def implementation_identity(family):
             else package.parents[2] / ("FastWAM/src/fastwam" if family == "fastwam" else "OpenWAM/openwam"))
     if root.is_dir():
         patterns = {
-            "ewm": ("model/architectures/ewm*.py", "model/architectures/lean*.py", "model/architectures/wan_event_codec.py",
+            "ewm": ("model/architectures/ewm*.py", "model/architectures/rgb_difference.py", "model/architectures/lean*.py", "model/architectures/wan_event_codec.py",
                     "model/architectures/temporal*.py", "dataloader/ewm_normalizer.py",
                     "model/text_encoder/t5_small.py", "model/video_backbone/encoder/dinov3.py",
                     "model/action_backbone/components.py", "model/action_backbone/separate_action_dit.py",
                     "model/architectures/event_codec.py", "model/video_backbone/cosmos_predict25/scheduler.py"),
             "openwam": ("deploy/engine.py", "deploy/model_loader.py", "deploy/denoise_schedule.py",
                         "model/architectures/dual_system/*.py", "dataloader/transforms/normalize.py",
-                        "model/video_backbone/wan/*.py"),
+                        "model/video_backbone/wan/*.py", "model/architectures/utils/video_lora.py",
+                        "dataloader/piper_eef.py"),
             "fastwam": ("runtime.py", "models/wan22/fastwam*.py", "models/wan22/lora.py", "models/wan22/helpers/*.py",
                         "datasets/lerobot/processors/fastwam_processor.py", "datasets/lerobot/utils/normalizer.py"),
         }[family]
@@ -110,7 +112,9 @@ def validate_training_contract(cfg, *, task=None, policy_mode=None):
     if task is not None and tasks is not None and task not in tasks:
         raise ValueError("evaluation task is not present in the checkpoint training tasks")
     dtype = OmegaConf.select(cfg, "dataloader.type")
-    allowed = {"action_only": {"ewm_piper_action_only", "ewm_piper_multitask_action_only"},
+    allowed = {"rgb_action_event": {"ewm_piper_multitask_rgb_action_event"},
+               "rgb_diff_action": {"ewm_piper_multitask_rgb_action_event"},
+               "action_only": {"ewm_piper_action_only", "ewm_piper_multitask_action_only"},
                "rgb_action": {"ewm_piper_rgb_action", "ewm_piper_multitask_rgb_action"}}
     if mode in allowed and dtype is not None and dtype not in allowed[mode]:
         raise ValueError("checkpoint loader differs from the RGB/state training contract")
@@ -132,7 +136,7 @@ def load_metadata(directory, family="ewm", *, checkpoint=None, checkpoint_step=N
         raise FileNotFoundError(f"normalization must accompany the model: {stats_path}; use --normalization")
     select = lambda key, default=None: OmegaConf.select(cfg, key, default=default)
     mode = validate_training_contract(cfg) if family == "ewm" else "rgb_action"
-    if mode not in {"joint", "rgb_action", "action_only"}:
+    if mode not in PREDICTION_KINDS:
         raise ValueError(f"unsupported action policy mode {mode}")
     if family == "ewm":
         horizon = int(select("dataloader.chunk_size"))
@@ -147,10 +151,27 @@ def load_metadata(directory, family="ewm", *, checkpoint=None, checkpoint_step=N
         raise ValueError("unsupported policy camera selection")
     stats = json.loads(stats_path.read_text()) if family == "ewm" else {}
     training_data = {}
-    for task, source in stats.get("sources", {}).items():
-        training_data[task] = {k: source[k] for k in ("collection_sha256", "episodes", "frames", "windows") if k in source}
-        if "input_signature" in source:
-            training_data[task]["legacy_input_signature"] = source["input_signature"]
+    if stats.get("source_stats") == "eight_dynamic_pooled_raw_train_rows":
+        # Cached multitask training stores relative file fingerprints, whereas
+        # older normalizers store a dictionary keyed directly by task.
+        tasks = stats.get("tasks", [])
+        if not tasks or len(set(tasks)) != len(tasks):
+            raise ValueError("pooled normalization needs distinct training tasks")
+        for task in tasks:
+            hashes = {}
+            for name in ("info.json", "ewm_normalization_stats.json"):
+                value = stats.get("sources", {}).get(f"datasets/piper_{task}/meta/{name}")
+                if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+                    raise ValueError(f"missing/invalid pooled training metadata SHA256: {task}/{name}")
+                hashes[name] = value
+            training_data[task] = {"metadata_file_sha256": hashes}
+    else:
+        for task, source in stats.get("sources", {}).items():
+            if not isinstance(source, dict):
+                raise ValueError("unsupported normalization source metadata format")
+            training_data[task] = {k: source[k] for k in ("collection_sha256", "episodes", "frames", "windows") if k in source}
+            if "input_signature" in source:
+                training_data[task]["legacy_input_signature"] = source["input_signature"]
     manifest = directory / "training_data_manifest.json"
     if manifest.exists():
         training_data = {"manifest": json.loads(manifest.read_text()), "manifest_sha256": file_sha256(manifest)}
@@ -163,8 +184,8 @@ def load_metadata(directory, family="ewm", *, checkpoint=None, checkpoint_step=N
         voxel_bins=int(stats.get("voxel", {}).get("num_bins", select("model.voxel_bins", 1))),
         count_clip=float(stats.get("voxel", {}).get("count_clip", 15)),
         observation_contract=RGB_LATENT_CONTRACT if mode == "rgb_action" else RGB_CONTRACT,
-        event_time_contract=EVENT_CONTRACT if mode == "joint" else None,
-        prediction_kind=("events" if mode == "joint" else "rgb" if mode == "rgb_action" else None) if family == "ewm" else None,
+        event_time_contract=EVENT_CONTRACT if mode in EVENT_INPUT_MODES else None,
+        prediction_kind=PREDICTION_KINDS[mode] if family == "ewm" else None,
         source_sha256=source_sha256, source_files_sha256=source_files,
         checkpoint_step=step, checkpoint_sha256=file_sha256(path),
         config_sha256=file_sha256(config_path), normalization_sha256=file_sha256(stats_path),
@@ -173,7 +194,10 @@ def load_metadata(directory, family="ewm", *, checkpoint=None, checkpoint_step=N
     )
     if family == "openwam":
         from .openwam.normalization import normalization_payload
-        descriptor["normalization_adapter"] = normalization_payload(stats_path)[0]
+        if select("dataloader.type") == "piper_alpha" and select("model.architecture.variant") == "joint_self_attn":
+            descriptor.update(prediction_kind="rgb", post_trial_visualization_supported=True)
+        descriptor["normalization_adapter"] = normalization_payload(
+            stats_path, alpha=select("dataloader.type") == "piper_alpha")[0]
     if family != "ewm":
         stride = int(select("dataloader.video_stride" if family == "openwam" else "data.train.action_video_freq_ratio", 1))
         if stride <= 0 or horizon % stride or (horizon // stride) % 4:
@@ -184,7 +208,10 @@ def load_metadata(directory, family="ewm", *, checkpoint=None, checkpoint_step=N
 
 def hello_metadata(descriptor, optimization=None):
     # Keep old wire clients operational; canonical clients only read descriptor.
+    visualization = ({"rgb_cameras": descriptor["event_cameras"]}
+                     if descriptor["mode"] in ("rgb_action", "rgb_action_event") else {})
     return {**descriptor, "policy_descriptor": descriptor, "training_mode": descriptor["mode"],
+            **visualization,
             "horizon": descriptor["action_horizon"],
             "checkpoints": [descriptor["checkpoint_step"]], "deferred_visualization_supported": False,
             **(optimization or {}), "optimization": optimization or {}}

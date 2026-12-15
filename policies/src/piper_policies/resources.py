@@ -60,7 +60,9 @@ class ResourceResolver:
 
     def config(self, cfg, family):
         from omegaconf import OmegaConf
-        result = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+        # OpenWAM run configs also carry Hydra-only training interpolations
+        # (e.g. project.output_dir). Resolve the selected model resources lazily.
+        result = OmegaConf.create(OmegaConf.to_container(cfg, resolve=family != "openwam"))
         fields = OPENWAM_RESOURCE_FIELDS if family == "openwam" else FASTWAM_RESOURCE_FIELDS
         for key in fields:
             value = OmegaConf.select(result, key)

@@ -1,7 +1,6 @@
 """Plan and run the versioned eight-task suite against independent services."""
 from __future__ import annotations
 
-import argparse
 from contextlib import nullcontext
 import json
 from pathlib import Path
@@ -9,41 +8,11 @@ import subprocess
 import sys
 
 from . import runner as client
-from ..collection.sampling import TASKS
+from .arguments import suite_parser as parser
 from ..collection.protocol import source_hashes, write_json
-from ..protocols.dynamic_evaluation import CONDITIONS, DEFAULT_CONDITIONS, supported_conditions, condition_breakdown, numerical_equal
+from ..protocols.dynamic_evaluation import supported_conditions, condition_breakdown, numerical_equal
 from ..protocols.evaluation_protocol import digest, load_scene_manifest
-from ..protocols.execution import DEFAULT_PROFILE, PROFILES, load_execution
-from ..protocols.ood_protocol import BACKGROUND_VERSION, BACKGROUND_PROFILES
-from ..protocols.suite import DEFAULT_SUITE
-
-
-def parser():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--output-dir', type=Path, required=True)
-    p.add_argument('--dataset-root', type=Path)
-    endpoints = p.add_mutually_exclusive_group()
-    endpoints.add_argument('--policy-url', help='one multitask policy service')
-    endpoints.add_argument('--policy-map', type=Path, help='JSON mapping task to WebSocket endpoint')
-    p.add_argument('--tasks', nargs='+', choices=TASKS, default=list(TASKS))
-    p.add_argument('--conditions', nargs='+', choices=CONDITIONS, default=list(DEFAULT_CONDITIONS))
-    p.add_argument('--suite', default=DEFAULT_SUITE)
-    p.add_argument('--execution-profile', choices=tuple(PROFILES), default=DEFAULT_PROFILE)
-    p.add_argument('--background-profile', choices=BACKGROUND_PROFILES, default=BACKGROUND_VERSION)
-    p.add_argument('--plan-only', action='store_true')
-    p.add_argument('--preflight', action='store_true', help='validate service contracts and write scenes without a GPU')
-    p.add_argument('--trials', type=int, default=50)
-    p.add_argument('--scene-seed', type=int, default=20280002)
-    p.add_argument('--seed', type=int, default=10000)
-    p.add_argument('--execution-horizon', type=int, default=10)
-    p.add_argument('--min-execution-steps', type=int)
-    p.add_argument('--sampling-steps', type=int, default=4)
-    p.add_argument('--record-predictions', action=argparse.BooleanOptionalAction, default=None)
-    p.add_argument('--latency-controller', choices=('serial', 'buffered', 'continuous'))
-    p.add_argument('--latency-aware', action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument('--interface-only', action='store_true')
-    p.add_argument('--max-steps', type=int)
-    return p
+from ..protocols.execution import load_execution
 
 
 def inspect_policy(endpoint, options, task, dataset, suite):

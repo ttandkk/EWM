@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-import numpy as np
 
 # Photometric exposure is in linear RGB; spatial shading and white balance
 # approximate sensor-side lighting variation without changing scene rendering.
@@ -90,6 +89,7 @@ def check_resume_rgb_ood(saved, current):
 
 def motion_kernel(length, angle_degrees):
     """Normalized anti-aliased straight-line PSF, not isotropic Gaussian blur."""
+    import numpy as np
     import cv2
     if length < 3 or length % 2 != 1:
         raise ValueError("motion kernel length must be odd and >=3")
@@ -115,6 +115,7 @@ class TrialRGBOOD:
     non-RGB observations keep their original identity and values.
     """
     def __init__(self, config, trial, cameras=("cam0", "cam_wrist")):
+        import numpy as np
         if trial < 0 or not cameras:
             raise ValueError("trial must be nonnegative and cameras nonempty")
         self.config, self.trial, self.cameras = config, trial, tuple(cameras)
@@ -164,6 +165,7 @@ class TrialRGBOOD:
         return {**self.config.metadata(), "trial": self.trial, "cameras": self.parameters}
 
     def apply_rgb(self, rgb):
+        import numpy as np
         import cv2
         if not self.config.enabled:
             return rgb

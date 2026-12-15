@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import time
 
-from ..contract import action_reply, validate_request
+from ..contract import EVENT_INPUT_MODES, action_reply, validate_request
 from ..metadata import load_metadata
 from ..resources import ResourceResolver
 
@@ -41,7 +41,7 @@ class EWMPolicy:
                     raise ValueError("training loader and model prediction horizons differ")
             if self.model.event_camera_mode != d["event_camera_mode"]:
                 raise ValueError("policy payload and config camera mode differ")
-        if d["mode"] == "joint":
+        if d["mode"] in EVENT_INPUT_MODES:
             if (self.model.voxel_bins != d["voxel_bins"] or int(cfg.dataloader.voxel_bins) != d["voxel_bins"]
                     or float(cfg.dataloader.count_clip) != d["count_clip"]
                     or cfg.dataloader.event_camera_mode != d["event_camera_mode"]):
@@ -65,7 +65,7 @@ class EWMPolicy:
                      prompt=[obs.prompt])
         if obs.voxel is not None:
             batch["obs_voxel"] = self.normalizer.normalize_voxel(torch.as_tensor(obs.voxel))[None].to(self.device)
-        if self.descriptor["mode"] == "rgb_action":
+        if self.descriptor["mode"] in ("rgb_action", "rgb_action_event"):
             views = {"dual": slice(None), "wrist_only": slice(1, 2), "global_only": slice(0, 1)}
             batch["obs_rgb"] = batch["obs_video"][:, views[self.descriptor["event_camera_mode"]]]
         generator = torch.Generator(device=self.device).manual_seed(obs.seed)

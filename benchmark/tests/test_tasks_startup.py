@@ -46,3 +46,21 @@ def test_specialized_entrypoint_applies_config_before_simulator_import(module, m
         runpy.run_module('piper_bench.tasks.' + module, run_name='__main__')
     assert imported
     assert not (tmp_path / 'unused').exists()
+
+
+def test_selected_registration_does_not_import_unrelated_tasks(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from piper_bench import tasks
+    calls, registered = [], []
+    def load(name):
+        calls.append(name)
+        assert name == "conveyor", "registration imported an unrelated task"
+        return SimpleNamespace(TASK="Test-Conveyor-v0", __name__="piper_bench.tasks.conveyor")
+    monkeypatch.setattr(tasks, "load_task", load)
+    monkeypatch.setitem(sys.modules, "gymnasium", SimpleNamespace(registry={},
+        register=lambda name, **kwargs: registered.append((name, kwargs))))
+    tasks.register_tasks(("conveyor",))
+    assert calls == ["conveyor"]
+    assert registered[0][0] == "Test-Conveyor-v0"
+    assert registered[0][1]["kwargs"]["env_cfg_entry_point"] == "piper_bench.tasks.conveyor.scene:make_env_cfg"

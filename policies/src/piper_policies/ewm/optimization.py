@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import time
 
+from ..contract import EVENT_INPUT_MODES
+
 
 def prepare_inference(policy, *, compile_core=False, compile_mode="default", cuda_graphs=False,
                       cache_bf16_weights=True, warmup_iters=0, benchmark_iters=None,
@@ -20,9 +22,9 @@ def prepare_inference(policy, *, compile_core=False, compile_mode="default", cud
     model, d = policy.model, policy.descriptor
     batch = dict(obs_video=torch.zeros((1, 2, 3, 256, 256), device=policy.device, dtype=torch.uint8),
                  proprio=torch.zeros((1, 8), device=policy.device), prompt=[warmup_prompt])
-    if d["mode"] == "joint":
+    if d["mode"] in EVENT_INPUT_MODES:
         batch["obs_voxel"] = torch.zeros((1, d["event_cameras"], 2*d["voxel_bins"], 256, 256), device=policy.device)
-    elif d["mode"] == "rgb_action":
+    if d["mode"] in ("rgb_action", "rgb_action_event"):
         views = {"dual": slice(None), "wrist_only": slice(1, 2), "global_only": slice(0, 1)}
         batch["obs_rgb"] = batch["obs_video"][:, views[d["event_camera_mode"]]]
 

@@ -22,14 +22,32 @@ def options(tmp_path):
     return ["--checkpoint-dir", str(checkpoint), "--output-dir", str(tmp_path / "new results")]
 
 
-@pytest.mark.parametrize("mode,recording", [("action_only", False), ("joint", True), ("rgb_action", True)])
-def test_formal_command_reaches_general_suite_parser(options, mode, recording):
+def test_openwam_native_formal_profile(options, monkeypatch):
+    (Path(options[1]) / "config.yaml").write_text("model: {architecture: {framework: dual_system}}\n")
+    monkeypatch.setenv("COMPILE_CORE", "true")
+    calls = []
+    monkeypatch.setattr(formal, "execute", lambda cmd, env, **kwargs: calls.append((cmd, env)) or 0)
+    assert formal.main(options + ["--family", "openwam", "--checkpoint-step", "30000"]) == 0
+    command, environment = calls[0]
+    assert command[command.index("--family") + 1] == "openwam"
+    assert command[command.index("--checkpoint-step") + 1] == "30000"
+    assert "--no-record-predictions" in command and environment["COMPILE_CORE"] == "false"
+    assert command[command.index("--trials") + 1] == "50"
+    assert command[command.index("--sampling-steps") + 1] == "4"
+
+
+@pytest.mark.parametrize("mode,recording", [("action_only", False), ("joint", True), ("rgb_action", True),
+                                              ("rgb_action_event", True), ("rgb_diff_action", True)])
+def test_formal_command_reaches_general_suite_parser(options, mode, recording, monkeypatch):
     suite_spec = importlib.util.spec_from_file_location("final_protocol_suite", ROOT / "scripts/eval_piper_eight_dynamic.py")
     suite = importlib.util.module_from_spec(suite_spec)
     suite_spec.loader.exec_module(suite)
     args = formal.parser().parse_args(options + ["--conditions", "id", "speed_ood", "--preflight"])
     command = formal.build_command(args, json.loads(formal.PROFILE.read_text()), mode)
-    resolved = suite.parser().parse_args(command[2:])
+    captured = []
+    monkeypatch.setattr(suite._suite, "run", lambda args, **kwargs: captured.append(args) or 0)
+    assert suite.main(command[2:]) == 0
+    resolved = captured[0]
     assert resolved.tasks == ["conveyor", "moving_carton", "turntable_cups", "rotating_tube",
                               "tennis_rolling", "tennis_falling", "tennis_parabolic", "tennis_container"]
     assert resolved.conditions == ["id", "speed_ood"]
@@ -37,9 +55,9 @@ def test_formal_command_reaches_general_suite_parser(options, mode, recording):
     assert (resolved.latency_controller, resolved.min_execution_steps, resolved.sampling_steps) == ("continuous", 8, 4)
     assert resolved.latency_aware and resolved.preflight
     assert resolved.execution_horizon == 10
-    assert resolved.checkpoint_step == 80000
+    assert command[command.index("--checkpoint-step") + 1] == "80000"
     assert resolved.record_predictions is recording
-    assert not resolved.decode_predicted_events  # No inline decoding in equivalent latency.
+    assert "--decode-predicted-events" not in command  # No inline decoding in equivalent latency.
     assert "--max-steps" not in command and not resolved.interface_only
 
 
@@ -167,3 +185,23 @@ def test_cpu_modes_never_submit_slurm_job(options, monkeypatch, flag):
     monkeypatch.setattr(formal.subprocess, "run", execute)
     assert formal.main(options + [flag]) == 0
     assert len(calls) == 1
+
+
+def test_model_resource_relocation_preserves_originals_and_fixed_protocol(options, tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "policies/src"))
+    from piper_policies.resources import ResourceResolver
+    pretrained = tmp_path / "frozen models"
+    args = formal.parser().parse_args(options + ["--pretrained-root", str(pretrained),
+        "--project-root", str(tmp_path), "--path-map", "/old/custom=/new/custom", "--dry-run"])
+    command = formal.build_command(args, json.loads(formal.PROFILE.read_text()), "joint")
+    assert command[command.index("--pretrained-root") + 1] == str(pretrained)
+    assert command[command.index("--project-root") + 1] == str(tmp_path)
+    assert command[command.index("--path-map") + 1] == "/old/custom=/new/custom"
+    original = dict(dino_path="/old/pretrained/dino", text_path="/old/pretrained/t5",
+                    event_vae_path="/old/custom/vae", event_patch_size=8)
+    mapped = ResourceResolver(pretrained_root=args.pretrained_root, project_root=args.project_root,
+                              path_maps=args.path_map).ewm_model_config(original)
+    assert mapped == dict(dino_path=str(pretrained / "dino"), text_path=str(pretrained / "t5"),
+                         event_vae_path="/new/custom/vae", event_patch_size=8)
+    assert original["dino_path"] == "/old/pretrained/dino"
+    assert command[command.index("--sampling-steps") + 1] == "4"

@@ -172,3 +172,44 @@ def test_demo_rejects_incompatible_old_preview_before_startup(task, monkeypatch,
         main(['demo', '--task', task])
     assert exc.value.code == 2
     assert 'invalid choice' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('argv', [
+    ['--help'], ['setup', '--help'], ['assets', '--help'], ['doctor', '--help'],
+    ['demo', '--help'], ['collect', '--help'], ['replay', '--help'],
+    ['evaluate', '--help'], ['evaluate', '--task', 'conveyor', '--help'],
+    ['evaluate', '--task=conveyor', '-h'], ['validate', '--help'],
+])
+@pytest.mark.parametrize('configured', [False, True])
+def test_help_in_stdlib_only_interpreter(argv, configured, tmp_path):
+    """-I -S excludes installed packages; help must not spawn configured runtimes."""
+    import subprocess
+    root = Path(__file__).resolve().parents[2]
+    config = tmp_path / 'config.json'
+    if configured:
+        config.write_text(json.dumps(dict(schema_version=1, profiles={
+            'simulation': dict(python=str(tmp_path / 'missing-sim-python')),
+            'writer': dict(python=str(tmp_path / 'missing-writer-python')),
+        })))
+    env = dict(os.environ, PIPER_HOME=str(tmp_path / 'unconfigured'), PIPER_CONFIG=str(config),
+               PIPER_SIM_PYTHON=str(tmp_path / 'missing-sim-python'),
+               PIPER_WRITER_PYTHON=str(tmp_path / 'missing-writer-python'))
+    code = f"""
+import importlib.util
+import sys
+sys.path[:0] = {[str(root / 'benchmark/src'), str(root / 'policies/src')]!r}
+assert importlib.util.find_spec('numpy') is None
+assert importlib.util.find_spec('PIL') is None
+from piper_bench.cli import main
+try:
+    result = main({argv!r})
+except SystemExit as exc:
+    result = exc.code
+assert result == 0, result
+assert not any(name.split('.')[0] in ('numpy', 'PIL', 'torch', 'isaaclab', 'isaacsim') for name in sys.modules)
+"""
+    result = subprocess.run([sys.executable, '-I', '-S', '-B', '-c', code], env=env,
+                            cwd=tmp_path, text=True, capture_output=True, timeout=20)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert 'usage:' in result.stdout
+    assert not (tmp_path / 'unconfigured').exists()

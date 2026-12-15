@@ -5,7 +5,7 @@ for additional provenance checks, but no model configuration is read here.
 """
 from __future__ import annotations
 
-import argparse
+from .constants import EVENT_INPUT_MODES
 import hashlib
 import json
 import subprocess
@@ -17,66 +17,17 @@ from pathlib import Path
 import numpy as np
 
 from . import runtime as shared
-from .rgb_ood import FIXED_MODES, RGBOODConfig, TrialRGBOOD
+from .arguments import build_parser
+from .rgb_ood import RGBOODConfig, TrialRGBOOD
 from piper_bench.tasks import load_task, register_tasks
-from piper_bench.collection.protocol import COLLECTION_TASKS as TASKS, source_hashes, write_json
+from piper_bench.collection.protocol import source_hashes, write_json
 from piper_bench.collection.sampling import VERSION as DYNAMIC_VERSION, VERSIONS as DYNAMIC_VERSIONS
 from piper_bench.protocols.dynamic_evaluation import step_budget, condition_breakdown, numerical_equal
 from piper_bench.protocols.evaluation_protocol import (
-    CONDITIONS, digest, load_scene_manifest, scene_manifest, stable_steps, validate_collection,
+    digest, load_scene_manifest, scene_manifest, stable_steps, validate_collection,
 )
-from piper_bench.protocols.execution import DEFAULT_PROFILE, PROFILES, load_execution
-from piper_bench.protocols.suite import DEFAULT_SUITE, load_suite, load_collection as suite_collection
-from piper_bench.protocols.ood_protocol import BACKGROUND_VERSION, BACKGROUND_PROFILES
-
-
-def build_parser(app_launcher=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--task", choices=TASKS, required=True)
-    parser.add_argument("--checkpoint-dir", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--suite", default=DEFAULT_SUITE)
-    parser.add_argument("--execution-profile", choices=tuple(PROFILES), default=DEFAULT_PROFILE)
-    parser.add_argument("--background-profile", choices=BACKGROUND_PROFILES, default=BACKGROUND_VERSION)
-    parser.add_argument("--policy-url", help="WebSocket policy endpoint; model runs in its own environment")
-    parser.add_argument("--dataset-dir", type=Path)
-    parser.add_argument("--ready-file", type=Path)
-    parser.add_argument("--output-dir", type=Path)
-    parser.add_argument("--scene-manifest", type=Path, help="Reuse an exact --plan-only JSON scene list")
-    parser.add_argument("--plan-only", action="store_true")
-    parser.add_argument("--resume", action="store_true")
-    parser.add_argument("--condition", choices=CONDITIONS, default="id")
-    parser.add_argument("--policy-mode", choices=("joint", "action_only", "rgb_action"), default="joint",
-                        help="Legacy server mode; versioned services declare their mode in hello")
-    parser.add_argument("--trials", type=int, default=50)
-    parser.add_argument("--max-steps", type=int, help="Fixed task limit from the selected suite; override only with --interface-only")
-    parser.add_argument("--sampling-steps", type=int, default=4)
-    parser.add_argument("--execution-horizon", "--action-chunk-size", type=int, default=10)
-    parser.add_argument("--min-execution-steps", type=int, default=None,
-                        help="Minimum actions per active continuous plan; 1 restores immediate switching")
-    parser.add_argument("--checkpoint-step", type=int)
-    parser.add_argument("--seed", type=int, default=10000)
-    parser.add_argument("--scene-seed", type=int, default=20280002)
-    parser.add_argument("--decode-predicted-events", action="store_true")
-    parser.add_argument("--record-predictions", action=argparse.BooleanOptionalAction, default=None,
-                        help="Record RGB/event latents and decode used predictions after each trial (default)")
-    parser.add_argument("--predicted-event-threshold", type=float, default=1/30)
-    parser.add_argument("--predicted-event-min-neighbors", type=int, default=2)
-    parser.add_argument("--profile-timing", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--latency-aware", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--latency-controller", choices=("serial", "buffered", "continuous"), default=None,
-                        help="continuous keeps inferring and switches after the minimum actions; execution-horizon only controls serial/buffered")
-    parser.add_argument("--pathtracing-spp", type=int)
-    parser.add_argument("--interface-only", action="store_true")
-    parser.add_argument("--rgb-ood-mode", choices=tuple(FIXED_MODES), default="clean",
-                        help="Existing stack RGB-only ablations; not physical lighting/exposure OOD")
-    if app_launcher is None:
-        parser.add_argument("--device", default="cpu")
-        parser.add_argument("--headless", action="store_true")
-        parser.add_argument("--enable_cameras", action="store_true")
-    else:
-        app_launcher.add_app_launcher_args(parser)
-    parser.set_defaults(device="cpu", speed_ood="none", conveyor_speed=None, conveyor_speed_range=None)
-    return parser
+from piper_bench.protocols.execution import load_execution
+from piper_bench.protocols.suite import load_suite, load_collection as suite_collection
 
 
 def load_settings(args):
@@ -253,8 +204,20 @@ def verify_policy_data(descriptor, task, dataset, suite):
     result = dict(scope="collection_metadata", collection_file_sha256=raw_hash,
                   policy_reference_present=bool(expected), status="not_provided")
     if expected:
-        if expected.get("collection_sha256") != raw_hash:
-            raise ValueError("Policy training collection metadata differs from the selected task suite/export")
+        file_hashes = expected.get("metadata_file_sha256")
+        if file_hashes is not None:
+            if dataset is None:
+                raise ValueError("Policy requires training source metadata; supply --dataset-dir")
+            if set(file_hashes) != {"info.json", "ewm_normalization_stats.json"}:
+                raise ValueError("Unsupported policy training source metadata files")
+            for name, expected_hash in file_hashes.items():
+                actual_hash = hashlib.sha256((dataset / "meta" / name).read_bytes()).hexdigest()
+                if actual_hash != expected_hash:
+                    raise ValueError(f"Policy training source metadata differs: {name}")
+            result.update(scope="training_info_and_normalization_metadata", metadata_file_sha256=file_hashes)
+        if "collection_sha256" in expected or file_hashes is None:
+            if expected.get("collection_sha256") != raw_hash:
+                raise ValueError("Policy training collection metadata differs from the selected task suite/export")
         result["status"] = "verified"
         if "metadata_identity" in expected:
             if dataset is None:
@@ -294,7 +257,7 @@ def run(args, dataset, collection, cfg, scenes):
     heartbeat = output / "progress.heartbeat"
     heartbeat.touch()
     shared.configure_renderer(collection["pathtracing_spp"])
-    register_tasks()
+    register_tasks((args.task,))
     dynamic = collection["version"] in DYNAMIC_VERSIONS
     calibration = collection["camera"]
     if args.task.startswith("tennis_"):
@@ -373,7 +336,7 @@ def run(args, dataset, collection, cfg, scenes):
                 inference_settings=dict(sampling_steps=args.sampling_steps,
                                         optimization=hello.get("optimization", {}),
                                         formal_configuration_matches=formal_inference_settings(hello)),
-                training_mode=args.policy_mode, event_input=args.policy_mode == "joint",
+                training_mode=args.policy_mode, event_input=args.policy_mode in EVENT_INPUT_MODES,
                 event_time_contract=shared.EVENT_TIME_CONTRACT, observation_row_offset=0,
                 latency_aware=args.latency_aware, latency_controller=args.latency_controller,
                 **({"min_execution_steps": args.min_execution_steps}

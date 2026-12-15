@@ -7,6 +7,9 @@ from dataclasses import dataclass
 import numpy as np
 
 VERSION = "piper_policy_v1"
+EVENT_INPUT_MODES = ("joint", "rgb_action_event", "rgb_diff_action")
+PREDICTION_KINDS = {"joint": "events", "rgb_action": "rgb", "rgb_action_event": "rgb",
+                    "rgb_diff_action": "rgb_diff", "action_only": None}
 RGB_CONTRACT = "rgb_state_pre_action_v1"
 RGB_LATENT_CONTRACT = "rgb_state_pre_action_rgb_latent_v1"
 EVENT_CONTRACT = "aligned_event_frame_pre_action_v1"
@@ -36,7 +39,7 @@ def validate_request(request, arrays, descriptor):
         raise ValueError("use post-trial visualization; inline future decoding is unsupported")
     if request.get("step", descriptor["checkpoint_step"]) != descriptor["checkpoint_step"]:
         raise ValueError("checkpoint step differs; start a separate service for each checkpoint")
-    events = descriptor["mode"] == "joint"
+    events = descriptor["mode"] in EVENT_INPUT_MODES
     key = "event_time_contract" if events else "observation_contract"
     expected = descriptor[key]
     if request.get(key) != expected:

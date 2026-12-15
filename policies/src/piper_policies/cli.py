@@ -59,9 +59,14 @@ def main(argv=None):
             "warmup_iters", "benchmark_iters", "sampling_steps", "warmup_prompt", "max_compile_action_error", "allow_compile_action_error")}
         inference["compile_core"] = args.compile_core is not False
         options.update(cache_context_kv=args.cache_context_kv, inference_options=inference)
+    elif args.family == "openwam":
+        options.update(compile_core=bool(args.compile_core), compile_mode=args.compile_mode)
     elif args.compile_core:
         parser.error("--compile-core currently controls EWM; use each WAM model's native configuration")
     policy = Policy(args.checkpoint_dir, device=args.device, resolver=resolver, **options)
+    if args.family == "openwam" and policy.alpha:
+        policy.warmup(warmup_iters=args.warmup_iters, benchmark_iters=args.benchmark_iters,
+                      sampling_steps=args.sampling_steps, prompt=args.warmup_prompt)
     from .server import serve_policy
     serve_policy(policy, ready_file=args.ready_file, host=args.host, port=args.port)
     return 0

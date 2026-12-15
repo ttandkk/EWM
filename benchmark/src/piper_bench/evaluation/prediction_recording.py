@@ -11,6 +11,10 @@ from pathlib import Path
 
 import numpy as np
 
+from .constants import PREDICTION_KINDS
+
+FORECAST_KEYS = {"rgb": "future_rgb", "events": "future_voxel", "rgb_diff": "future_rgb_diff"}
+
 
 class PredictionArchive:
     """One evaluator owns this server; a new trial also clears an interrupted one."""
@@ -51,7 +55,7 @@ class PredictionArchive:
         self.count += 1
         return True
 
-    def handle(self, request, model):
+    def handle(self, request, model, *, decode_rgb=None, frame_stride=1):
         import torch
 
         op = request["op"]
@@ -77,24 +81,31 @@ class PredictionArchive:
         started = time.perf_counter()
         with torch.inference_mode(), torch.autocast(device.type, dtype=torch.bfloat16,
                                                    enabled=device.type == "cuda"):
-            prediction = model._decode_future(observed.to(device), future.to(device))[0]
-        if prediction.ndim != 5 or not torch.isfinite(prediction).all():
-            raise ValueError("invalid post-trial prediction")
-        rgb = model.training_mode == "rgb_action"
-        if rgb:
-            value = (prediction.float().clamp(0, 1) * 255).round().to(torch.uint8).cpu().numpy()
-        else:
-            value = prediction.float().cpu().numpy()
+            if decode_rgb is not None:
+                value = decode_rgb(observed.to(device), future.to(device))
+                if value.dtype != np.uint8 or value.ndim != 5:
+                    raise ValueError("invalid decoded RGB forecast")
+                kind = "rgb"
+                metadata["frame_stride"] = frame_stride
+            else:
+                prediction = model._decode_future(observed.to(device), future.to(device))[0]
+                if prediction.ndim != 5 or not torch.isfinite(prediction).all():
+                    raise ValueError("invalid post-trial prediction")
+                kind = PREDICTION_KINDS[model.training_mode]
+                if kind == "rgb":
+                    value = (prediction.float().clamp(0, 1) * 255).round().to(torch.uint8).cpu().numpy()
+                else:
+                    value = prediction.float().cpu().numpy()
         del self.records[anchor]
         self.bytes -= size
-        return dict(ok=True, **metadata, prediction_kind="rgb" if rgb else "events",
+        return dict(ok=True, **metadata, prediction_kind=kind,
                     prediction_frames=len(value), decode_seconds=time.perf_counter()-started), {
-                        "future_rgb" if rgb else "future_voxel": value}
+                        FORECAST_KEYS[kind]: value}
 
 
 def recording_enabled(args):
     return bool(getattr(args, "record_predictions", False) and
-                getattr(args, "policy_mode", "joint") in ("joint", "rgb_action"))
+                PREDICTION_KINDS.get(getattr(args, "policy_mode", "joint")) is not None)
 
 
 def recording_metadata(args):
@@ -102,8 +113,8 @@ def recording_metadata(args):
     inline = bool(not enabled and getattr(args, "decode_predicted_events", False))
     return dict(record_predictions=enabled,
                 prediction_decode_phase="post_trial" if enabled else "inline" if inline else "disabled",
-                prediction_kind=("rgb" if args.policy_mode == "rgb_action" else "events") if enabled or inline else None,
-                decode_predicted_rgb=enabled and args.policy_mode == "rgb_action",
+                prediction_kind=PREDICTION_KINDS[args.policy_mode] if enabled or inline else None,
+                decode_predicted_rgb=enabled and PREDICTION_KINDS[args.policy_mode] == "rgb",
                 prediction_decode_in_equivalent_latency=inline)
 
 
@@ -144,6 +155,9 @@ def prediction_row(prediction, *, kind, cameras, label):
     for name, value in zip(cameras, prediction if prediction is not None else (), strict=prediction is not None):
         if kind == "rgb":
             image = cv2.cvtColor(value.transpose(1, 2, 0), cv2.COLOR_RGB2BGR)
+        elif kind == "rgb_diff":
+            off, on = np.rint(value * 255).astype(np.uint8)
+            image = np.stack((off, np.zeros_like(off), on), axis=-1)
         else:
             image = np.full((256, 256, 3), 255, np.uint8)
             image[value[0] > 0] = (255, 0, 0)
@@ -196,9 +210,17 @@ def append_prediction_video(path, rows, *, ffmpeg, decode, kind, cameras, heartb
                     plans.append(metadata)
                     current_anchor = anchor
                 label = f"obs={anchor} t={step}"
-                # Short asymmetric event horizons must not repeat their last frame.
-                if index < len(forecast):
-                    prediction = forecast[index]
+                stride = metadata.get("frame_stride", 1)
+                if type(stride) is not int or stride < 1:
+                    raise ValueError("invalid prediction frame stride")
+                # Native forecast samples are at +stride, +2*stride, ... .
+                # Hold the most recent forecast up to the end of its horizon.
+                offset = index + 1
+                sample = offset // stride
+                if 1 <= sample and offset <= len(forecast) * stride:
+                    prediction = forecast[sample - 1]
+                    if stride > 1:
+                        label += f" pred_t={anchor + sample * stride}"
             panel = prediction_row(prediction, kind=kind, cameras=cameras, label=label)
             writer.stdin.write(np.ascontiguousarray(np.vstack((frame, panel))).tobytes())
         if capture.read()[0]:
@@ -230,7 +252,7 @@ def finish_recording(args, conn, hello, request, video, rows, heartbeat):
         return None
     from .event_visualization import predicted_event_counts
 
-    kind = "rgb" if args.policy_mode == "rgb_action" else "events"
+    kind = PREDICTION_KINDS[args.policy_mode]
     count = hello.get("rgb_cameras") if kind == "rgb" else hello.get("event_cameras")
     cameras = ("cam0", "cam_wrist") if count == 2 else ("cam_wrist",)
     session = args._prediction_session
@@ -239,13 +261,16 @@ def finish_recording(args, conn, hello, request, video, rows, heartbeat):
         reply, arrays = request(conn, dict(op="visualization_decode", session=session, observation_step=anchor))
         if reply.get("source_observation_step") != anchor or reply.get("prediction_kind") != kind:
             raise ValueError("post-trial prediction metadata differs")
-        value = arrays["future_rgb" if kind == "rgb" else "future_voxel"]
+        value = arrays[FORECAST_KEYS[kind]]
         if (value.ndim != 5 or value.shape[1:] != (len(cameras), 3 if kind == "rgb" else 2, 256, 256)
                 or not len(value) or not np.isfinite(value).all()):
             raise ValueError("invalid post-trial prediction shape or values")
         if kind == "events":
             value = predicted_event_counts(value, count_clip=int(hello.get("count_clip", 15)),
                 occupancy_threshold=args.predicted_event_threshold, min_neighbors=args.predicted_event_min_neighbors)
+        elif kind == "rgb_diff":
+            # Luma changes are already normalized. Keep their magnitude, without event filtering.
+            value = np.clip(value, 0, 1)
         elif value.dtype != np.uint8:
             raise ValueError("post-trial RGB must be uint8")
         return value, {k: v for k, v in reply.items() if k != "ok"}

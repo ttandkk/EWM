@@ -21,7 +21,9 @@
   "record_predictions": {
     "action_only": false,
     "joint": true,
-    "rgb_action": true
+    "rgb_action": true,
+    "rgb_action_event": true,
+    "rgb_diff_action": true
   },
   "prediction_decode_phase": "post_trial",
   "prediction_decode_in_equivalent_latency": false,

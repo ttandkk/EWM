@@ -69,7 +69,13 @@ bash scripts/eval_piper_final.sh \
 ```
 
 `--checkpoint-step` defaults to `80000`; `--dataset-root` defaults to the project's
-`datasets/`. A checkpoint directory needs its config, normalization and selected
+`datasets/`. Use `--pretrained-root /path/to/pretrained` to relocate frozen DINO/T5/VAE
+resources in memory, including paths serialized inside the policy checkpoint.
+`--project-root` resolves relative model resources; repeat `--path-map OLD=NEW`
+for explicit prefix mappings. These options preserve the original files and
+fixed evaluation settings.
+
+A checkpoint directory needs its config, normalization and selected
 policy checkpoint for execution. `--dry-run` reads only the config; it does not
 claim that checkpoint/data validation has passed. `--preflight` performs the
 existing CPU validation and writes plans; `--plan-only` uses the suite planner.

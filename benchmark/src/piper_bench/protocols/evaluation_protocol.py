@@ -5,8 +5,6 @@ import json
 import math
 from pathlib import Path
 
-import numpy as np
-
 from piper_bench.tasks import load_task
 from piper_bench.collection.protocol import TASKS
 from piper_bench.collection.protocol import SPEEDS
@@ -70,6 +68,7 @@ def scene_manifest(collection, trials=50, seed=20280002, condition="id", *, back
     Even the open OOD boundaries are strict, using the next representable float
     if necessary. Failed trials are never retried or replaced by easier scenes.
     """
+    import numpy as np
     from piper_bench.collection.sampling import VERSIONS as DYNAMIC_VERSIONS
     if collection.get("version", collection["plan"]["version"]) in DYNAMIC_VERSIONS:
         from piper_bench.protocols.dynamic_evaluation import scene_manifest as dynamic_manifest

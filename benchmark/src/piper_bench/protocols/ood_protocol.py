@@ -4,8 +4,6 @@ This manifest describes perturbations, not a policy-evaluation runner. Pair
 trial i with slot i of dynamic_collection.make_plan(..., 'evaluation'), retry=0.
 """
 from piper_bench.collection.sampling import TASKS
-from piper_bench.sensors.lighting import sample_plan as lighting_plan
-from piper_bench.sensors.motion_blur import sample_plan as blur_plan
 
 VERSION = "piper_eight_dynamic_imaging_ood_v3"
 BACKGROUND_VERSION = "piper_eight_dynamic_background_ood_v5_grey_green"
@@ -38,6 +36,8 @@ def configure_background(scene, version=BACKGROUND_VERSION):
 
 
 def make_plan(task, condition, seed, *, background_version=BACKGROUND_VERSION):
+    from piper_bench.sensors.motion_blur import sample_plan as blur_plan
+    from piper_bench.sensors.lighting import sample_plan as lighting_plan
     if task not in TASKS or condition not in CONDITIONS or seed < 0:
         raise ValueError("invalid dynamic task, imaging condition or seed")
     rows = [dict(trial=i) for i in range(50)]

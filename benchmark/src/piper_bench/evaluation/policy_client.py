@@ -1,4 +1,5 @@
 """Raw-observation policy transport and action-plan validation."""
+from .constants import EVENT_INPUT_MODES, PREDICTION_KINDS
 import math
 import numpy as np
 from .constants import CAMERAS, CONTROL_HZ, EVENT_TIME_CONTRACT, OBSERVATION_CONTRACT, RGB_ACTION_CONTRACT
@@ -132,13 +133,15 @@ def validate_descriptor(hello, args):
     if any(descriptor.get(key) != value for key, value in expected.items()):
         raise ValueError("Policy observation/action geometry or timing contract differs")
     mode = descriptor.get("mode")
-    if mode not in ("joint", "rgb_action", "action_only"):
+    if mode not in PREDICTION_KINDS:
         raise ValueError("Unsupported policy input mode")
     horizon = descriptor.get("action_horizon")
     if type(horizon) is not int or horizon <= 0 or hello.get("horizon") != horizon:
         raise ValueError("Invalid policy action horizon")
     cameras = CAMERAS
-    if mode == "joint":
+    if mode in EVENT_INPUT_MODES:
+        if mode != "joint" and descriptor.get("prediction_kind") != PREDICTION_KINDS[mode]:
+            raise ValueError("Prediction kind differs from the requested event-conditioned policy")
         if (descriptor.get("event_time_contract") != EVENT_TIME_CONTRACT
                 or descriptor.get("voxel_bins") != 1 or descriptor.get("count_clip") != 15):
             raise ValueError("Policy event representation differs from one-bin/count-clip-15 observations")

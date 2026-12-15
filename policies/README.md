@@ -94,6 +94,12 @@ structure is `{"version":"piper_training_data_v1","tasks":{"conveyor":
 The optional metadata_identity uses the benchmark's canonical JSON hashes;
 collection_sha256 remains the original file-byte hash. Missing full data
 manifests must not be described as verification of all training videos/actions.
+Pooled cached EWM normalizers (`source_stats=eight_dynamic_pooled_raw_train_rows`)
+record relative file fingerprints instead of task dictionaries. Their per-task
+`info.json` and `ewm_normalization_stats.json` byte hashes are checked against
+`--dataset-root`; both metadata files must be present. The recorded verification
+scope is `training_info_and_normalization_metadata`. Parquet size/mtime entries
+are not treated as content hashes or as proof that full training data was checked.
 
 ## Protocol
 

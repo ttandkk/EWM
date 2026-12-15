@@ -14,10 +14,16 @@ CONDITIONS = ("id", "lighting_ood", "blur_ood", "background_ood", "speed_ood")
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--family", choices=("ewm", "openwam"), default="ewm")
+    p.add_argument("--openwam-compiled-video", action="store_true",
+                   help="Compile the native alpha MoT loop and render RGB predictions after each trial")
     p.add_argument("--checkpoint-dir", type=Path, required=True)
     p.add_argument("--checkpoint-step", type=int, default=80000)
     p.add_argument("--output-dir", type=Path, required=True)
     p.add_argument("--dataset-root", type=Path, default=ROOT / "datasets")
+    p.add_argument("--pretrained-root", type=Path, help="Relocate frozen encoders without rewriting the checkpoint")
+    p.add_argument("--project-root", type=Path, help="Resolve relative model resource paths")
+    p.add_argument("--path-map", action="append", default=[], metavar="OLD_ROOT=NEW_ROOT")
     p.add_argument("--conditions", nargs="+", choices=CONDITIONS, default=["id"])
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true",
@@ -29,10 +35,14 @@ def parser():
     return p
 
 
-def checkpoint_mode(directory):
+def checkpoint_mode(directory, family="ewm"):
     # Inspect only the configuration: neither load weights nor initialize CUDA.
     from omegaconf import OmegaConf
     config = OmegaConf.load(directory / "config.yaml")
+    if family == "openwam":
+        if config.model.get("architecture", {}).get("framework") != "dual_system":
+            raise ValueError("Expected a dual-system OpenWAM checkpoint")
+        return "rgb_action"
     return config.model.get("training_mode", "joint")
 
 
@@ -43,13 +53,23 @@ def build_command(args, profile, mode):
         raise ValueError("Duplicate evaluation conditions")
     if args.checkpoint_step <= 0:
         raise ValueError("checkpoint-step must be positive")
-    recording = profile["record_predictions"][mode]
+    if args.openwam_compiled_video and args.family != "openwam":
+        raise ValueError("--openwam-compiled-video requires --family openwam")
+    recording = args.openwam_compiled_video or (args.family == "ewm" and profile["record_predictions"][mode])
     command = ["bash", str(ROOT / "scripts/eval_piper_eight_dynamic.sh"),
                "--checkpoint-dir", str(args.checkpoint_dir.expanduser().resolve()),
                "--checkpoint-step", str(args.checkpoint_step),
                "--dataset-root", str(args.dataset_root.expanduser().resolve()),
                "--output-dir", str(args.output_dir.expanduser().resolve()),
                "--conditions", *args.conditions, "--tasks", *profile["tasks"]]
+    if args.family != "ewm":
+        command.extend(["--family", args.family])
+    for option in ("pretrained_root", "project_root"):
+        value = getattr(args, option)
+        if value is not None:
+            command.extend(["--" + option.replace("_", "-"), str(value.expanduser().resolve())])
+    for mapping in args.path_map:
+        command.extend(["--path-map", mapping])
     for option in ("trials", "seed", "scene_seed", "sampling_steps", "latency_controller",
                    "min_execution_steps", "execution_horizon"):
         command.extend(["--" + option.replace("_", "-"), str(profile[option])])
@@ -89,18 +109,22 @@ def main(argv=None):
     args = p.parse_args(argv)
     profile = json.loads(PROFILE.read_text())
     try:
-        mode = checkpoint_mode(args.checkpoint_dir.expanduser().resolve())
+        mode = checkpoint_mode(args.checkpoint_dir.expanduser().resolve(), args.family)
         command = build_command(args, profile, mode)
     except (OSError, ValueError, KeyError) as exc:
         p.error(str(exc))
     # Protocol settings take precedence over a shell's historical environment.
     # Scheduling settings (GPU, time, partition) remain under caller control.
     environment = dict(os.environ)
-    environment.update(profile["environment"])
-    report = dict(profile=profile["version"], training_mode=mode, command=command,
-                  environment=profile["environment"],
+    model_environment = profile["environment"] if args.family == "ewm" else {
+        "COMPILE_CORE": "true" if args.openwam_compiled_video else "false", "COMPILE_MODE": "default",
+        "WARMUP_ITERS": profile["environment"]["WARMUP_ITERS"],
+        "BENCHMARK_ITERS": profile["environment"]["BENCHMARK_ITERS"]}
+    environment.update(model_environment)
+    report = dict(profile=profile["version"], family=args.family, training_mode=mode, command=command,
+                  environment=model_environment,
                   prediction_decode_phase=profile["prediction_decode_phase"]
-                  if profile["record_predictions"][mode] else "disabled",
+                  if "--record-predictions" in command else "disabled",
                   prediction_decode_in_equivalent_latency=profile["prediction_decode_in_equivalent_latency"])
     print(json.dumps(report, indent=2), flush=True)
     if args.dry_run:

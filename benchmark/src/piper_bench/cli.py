@@ -110,7 +110,12 @@ def main(argv=None):
         if command == "serve":
             return serve(rest)
         if command == "evaluate":
-            target = "evaluation.runner" if any(a == "--task" or a.startswith("--task=") for a in rest) else "evaluation.suite"
+            single_task = any(a == "--task" or a.startswith("--task=") for a in rest)
+            if help_only:
+                from .evaluation.arguments import build_parser, suite_parser
+                (build_parser() if single_task else suite_parser()).parse_args(rest)
+                return 0
+            target = "evaluation.runner" if single_task else "evaluation.suite"
         else:
             target = routes[command]
         return importlib.import_module("piper_bench." + target).main(rest)

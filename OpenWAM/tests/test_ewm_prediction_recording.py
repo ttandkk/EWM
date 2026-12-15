@@ -33,7 +33,8 @@ def sample_record(archive, anchor=0):
     return request, result
 
 
-@pytest.mark.parametrize("kind,key", [("joint", "future_voxel"), ("rgb_action", "future_rgb")])
+@pytest.mark.parametrize("kind,key", [("joint", "future_voxel"), ("rgb_action", "future_rgb"),
+                                      ("rgb_action_event", "future_rgb"), ("rgb_diff_action", "future_rgb_diff")])
 def test_archive_preserves_exact_condition_without_decoding_or_gpu_aliases(kind, key):
     model = Decoder(kind)
     archive = recording.PredictionArchive()
@@ -47,7 +48,7 @@ def test_archive_preserves_exact_condition_without_decoding_or_gpu_aliases(kind,
     reply, arrays = archive.handle(dict(op="visualization_decode", session="trial", observation_step=0), model)
     assert model.calls == 1
     assert reply["source_observation_step"] == 0 and reply["sampling_steps"] == 4
-    np.testing.assert_allclose(arrays[key], 102 if kind == "rgb_action" else .4, atol=1e-6)
+    np.testing.assert_allclose(arrays[key], 102 if key == "future_rgb" else .4, atol=1e-6)
     assert not archive.records and archive.bytes == 0
     reply, _ = archive.handle(dict(op="visualization_end", session="trial"), model)
     assert reply["recorded_predictions"] == 1 and reply["peak_archive_bytes"] > 0
@@ -132,15 +133,17 @@ def test_failed_postprocessing_clears_archive_session(monkeypatch, tmp_path):
     assert not hasattr(args, "_prediction_session")
 
 
-@pytest.mark.parametrize("kind,cameras", [("rgb", ("cam0", "cam_wrist")), ("events", ("cam_wrist",))])
-def test_real_video_append_has_exact_frame_alignment_and_no_repeated_tail(tmp_path, kind, cameras):
+@pytest.mark.parametrize("kind,cameras,stride", [
+    ("rgb", ("cam0", "cam_wrist"), 1), ("events", ("cam_wrist",), 1),
+    ("rgb", ("cam0", "cam_wrist"), 4)])
+def test_real_video_append_has_exact_frame_alignment_and_no_repeated_tail(tmp_path, kind, cameras, stride):
     import cv2
     import subprocess
+    from piper_bench.backend.video import find_ffmpeg
 
-    root = Path(__file__).resolve().parents[2]
-    ffmpeg = sorted((root/"envs/openwam/lib").glob("python*/site-packages/imageio_ffmpeg/binaries/ffmpeg-*"))[0]
+    ffmpeg = find_ffmpeg()
     path = tmp_path/"trial_000_recording.mp4"
-    source = np.full((4, 512, 512, 3), 30, np.uint8)
+    source = np.full((2*stride + 2, 512, 512, 3), 30, np.uint8)
     subprocess.run([str(ffmpeg), "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", "512x512",
         "-r", "30", "-i", "-", "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(path)],
         input=source.tobytes(), check=True)
@@ -159,10 +162,9 @@ def test_real_video_append_has_exact_frame_alignment_and_no_repeated_tail(tmp_pa
         else:
             forecast = np.zeros((2, 1, 2, 256, 256), np.uint8)
             forecast[1, :, 1] = 1
-        return forecast, dict(source_observation_step=anchor)
-    rows = [dict(step=1, action_source="bootstrap_wait_hold", chunk_index=None),
-            dict(step=2, source_observation_step=0, chunk_index=1),
-            dict(step=3, source_observation_step=0, chunk_index=2)]
+        return forecast, dict(source_observation_step=anchor, frame_stride=stride)
+    rows = [dict(step=1, action_source="bootstrap_wait_hold", chunk_index=None)]
+    rows.extend(dict(step=i, source_observation_step=0, chunk_index=i-1) for i in range(2, len(source)))
     result = recording.append_prediction_video(path, rows, ffmpeg=str(ffmpeg), decode=decode,
         kind=kind, cameras=cameras, heartbeat=tmp_path/"heartbeat")
     assert calls == [0] and result["decoded_predictions"] == 1
@@ -176,10 +178,13 @@ def test_real_video_append_has_exact_frame_alignment_and_no_repeated_tail(tmp_pa
             frames.append(frame)
     finally:
         video.release()
-    assert len(frames) == 4 and all(f.shape == (768, 512, 3) for f in frames)
+    assert len(frames) == len(source) and all(f.shape == (768, 512, 3) for f in frames)
     x = 100 if kind == "rgb" else 356
-    assert frames[2][700, x, 2] > 200 and frames[2][700, x, 0] < 20
-    assert frames[3][700, x].min() > 240  # Exhausted forecast is blank, not repeated.
+    assert frames[2*stride][700, x, 2] > 200 and frames[2*stride][700, x, 0] < 20
+    assert frames[-1][700, x].min() > 240  # Exhausted forecast is blank, not repeated.
+    if stride > 1:
+        assert frames[stride-1][700, x].min() > 240
+        assert all(frames[i][700, x].max() < 20 for i in range(stride, 2*stride))
     # Compare against the actual H.264 input, not the pre-encoding synthetic pixels.
     assert np.abs(frames[2][:500].astype(float)-decoded_source[:500]).mean() < 5
 

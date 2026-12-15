@@ -6,16 +6,12 @@ from pathlib import Path
 import shutil
 import subprocess
 
-import numpy as np
-from PIL import Image
-
 from piper_bench.tasks import load_task
 from piper_bench.collection.protocol import OBJECT_COUNTS
 from piper_bench.collection.protocol import check_attempts
 from piper_bench.collection.protocol import episode_spec
 from piper_bench.collection.protocol import make_plan
 from piper_bench.collection.protocol import write_json
-from piper_bench.collection.runtime import terminal_valid
 from piper_bench.collection.sampling import TENNIS_TASKS
 from piper_bench.collection.sampling import physics_hz
 
@@ -34,6 +30,9 @@ def validate_sampling(config, episodes, contract):
 
 
 def validate(root, episodes):
+    from piper_bench.collection.runtime import terminal_valid
+    from PIL import Image
+    import numpy as np
     import pyarrow.parquet as pq
     root = Path(root)
     def read(name):

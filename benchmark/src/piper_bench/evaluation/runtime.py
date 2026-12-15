@@ -1,4 +1,5 @@
 """Shared rollout timing and observation handling for all Piper tasks."""
+from .constants import PREDICTION_KINDS
 import argparse
 import json
 import math
@@ -206,9 +207,9 @@ def validate_args(args):
         args.latency_controller = profile.latency_controller
     if args.latency_controller == "continuous" and not args.latency_aware:
         raise ValueError("Continuous control requires --latency-aware")
-    if args.policy_mode not in ("joint", "action_only", "rgb_action"):
+    if args.policy_mode not in PREDICTION_KINDS:
         raise ValueError("Unsupported conveyor policy mode")
-    if args.policy_mode in ("action_only", "rgb_action") and args.decode_predicted_events:
+    if args.policy_mode != "joint" and args.decode_predicted_events:
         raise ValueError("RGB/state-only policies do not predict events")
     if args.device != "cpu":
         raise ValueError("Use --device cpu for validated conveyor contacts; RTX/EVIS still use the GPU")

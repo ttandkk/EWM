@@ -25,6 +25,74 @@ def arrays():
     return dict(obs_video=video,proprio=np.full(8,4.,np.float32))
 
 
+def test_openwam_warmup_uses_the_request_path_and_separates_benchmark_times():
+    from piper_policies.contract import validate_request
+    from piper_policies.openwam.adapter import OpenWAMPolicy
+    policy = OpenWAMPolicy.__new__(OpenWAMPolicy)
+    policy.descriptor = descriptor()
+    obs_seeds = []
+
+    def predict(req, values):
+        obs = validate_request(req, values, policy.descriptor)
+        assert obs.sampling_steps == 4 and obs.prompt == "warm up"
+        obs_seeds.append(obs.seed)
+        return {"inference_seconds": obs.seed + .1}, {}
+
+    policy.handle = predict
+    policy.warmup(warmup_iters=3, benchmark_iters=3, sampling_steps=4, prompt="warm up")
+    assert obs_seeds == list(range(6))
+    assert policy.optimization["warmup_seconds"] == [.1, 1.1, 2.1]
+    assert policy.optimization["startup_benchmark"]["inference_seconds"] == [3.1, 4.1, 5.1]
+
+
+def test_alpha_archive_decodes_same_plan_only_after_trial_and_splits_future_views():
+    import torch
+    from PIL import Image
+    from piper_bench.evaluation.prediction_recording import PredictionArchive
+    from piper_policies.openwam.adapter import OpenWAMPolicy
+
+    policy = OpenWAMPolicy.__new__(OpenWAMPolicy)
+    policy.alpha = policy.multiview = True
+    policy.video_stride, policy.video_frames = 4, 9
+    policy.archive = PredictionArchive()
+    policy.device = torch.device("cpu")
+    policy.descriptor = dict(descriptor(), post_trial_visualization_supported=True)
+    policy.model = torch.nn.Linear(1, 1)
+    latents = torch.arange(3.).reshape(1, 1, 3, 1, 1)
+    calls = []
+
+    def generate(conditions):
+        assert conditions["return_video_latents"]
+        return {"video_latents": latents, "actions": np.tile([0, 0, 0, 1, 0, 0, 0, 1, 0, 1], (4, 1))}
+
+    def decode(value, *, tiled):
+        calls.append(1)
+        assert not tiled and value.flatten().tolist() == [0, 1, 2]
+        frames = []
+        for i in range(9):
+            frame = Image.new("RGB", (320, 384))
+            frame.paste((i, 0, 0), (0, 0, 320, 256))
+            frame.paste((0, i, 0), (0, 256, 160, 384))
+            frames.append(frame)
+        return frames
+
+    policy.engine = SimpleNamespace(generate=generate)
+    policy.model.video_backbone = SimpleNamespace(decode_video=decode)
+    session = {"session": "trial"}
+    policy.handle(dict(session, op="visualization_begin"), {})
+    reply, payload = policy.handle(dict(request(), record_prediction=dict(session, observation_step=0)), arrays())
+    assert reply["prediction_recorded"] and set(payload) == {"executed_actions"} and not calls
+    latents.fill_(99)
+    reply, payload = policy.handle(dict(session, op="visualization_decode", observation_step=0), {})
+    assert calls == [1] and reply["frame_stride"] == 4 and reply["prediction_frames"] == 8
+    rgb = payload["future_rgb"]
+    assert rgb.shape == (8, 2, 3, 256, 256) and rgb.dtype == np.uint8
+    np.testing.assert_array_equal(rgb[:, 0, 0, 0, 0], np.arange(1, 9))
+    np.testing.assert_array_equal(rgb[:, 1, 1, 0, 0], np.arange(1, 9))
+    policy.handle(dict(session, op="visualization_end"), {})
+    assert policy.archive.bytes == 0
+
+
 def test_openwam_native_engine_preserves_physical_actions_and_layout():
     torch=pytest.importorskip("torch")
     pytest.importorskip("openwam")

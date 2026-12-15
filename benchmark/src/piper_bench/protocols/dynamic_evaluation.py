@@ -4,8 +4,6 @@ import json
 import math
 from pathlib import Path
 
-import numpy as np
-
 from piper_bench.collection.sampling import TASKS
 from piper_bench.collection.sampling import VERSION as COLLECTION_V1
 from piper_bench.collection.sampling import NARROW_VERSION
@@ -111,6 +109,7 @@ def speed_bounds(task, condition, plan):
 
 
 def scene_manifest(collection, trials=50, seed=20280002, condition='id', *, background_version=None):
+    import numpy as np
     from piper_bench.protocols.evaluation_protocol import digest
     task = collection['task']
     if task not in TASKS or condition not in supported_conditions(task) or not 1 <= trials <= 50 or not 0 <= seed < 2**63:
