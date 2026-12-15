@@ -1,0 +1,15 @@
+defaults:
+- train_ewm_sp4
+- _self_
+model:
+  training_mode: rgb_diff_action
+  rgb_diff_clip: 356.610574
+dataloader:
+  type: ewm_piper_multitask_rgb_action_event
+project:
+  wandb:
+    project: CVPR2027-EWM
+    run_name: ewm-rgb-diff-medium-sp4
+    entity: null
+training:
+  output_path: ${oc.env:EWM_EIGHT_OUTPUT,outputs/ewm_sp4_rgb_diff_medium}

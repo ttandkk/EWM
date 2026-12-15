@@ -1,0 +1,14 @@
+# Shared SP4 controls. Use one of the named size/target presets for training.
+defaults:
+  - train_ewm_eight
+  - _self_
+
+model:
+  visual_hidden_dim: 768
+  expert_init_seed: null
+
+dataloader:
+  seed: ${project.seed}
+  compact_events: true
+  use_event_frame_cache: true
+  current_dino_cache_root: ${oc.env:EWM_DINO_CACHE,${dataloader.cache_root}/current_dino_fixed32}

@@ -135,6 +135,8 @@ def load_resume_state(state_dir, metadata, accelerator, model, optimizer, schedu
     policy_model = accelerator.unwrap_model(model)
     training_mode = getattr(policy_model, "training_mode", "joint")
     expected_format = {"joint": "ewm_wan_latent_v2", "event_only": "ewm_wan_latent_v2",
+                       "rgb_diff_action": "ewm_rgb_diff_action_latent_v1",
+                       "rgb_action_event": "ewm_rgb_action_event_latent_v1",
                        "rgb_action": "ewm_rgb_action_latent_v1",
                        "action_only": "ewm_action_only_v2"}.get(training_mode)
     if expected_format is None or policy.get("format") != expected_format or int(policy.get("step", -1)) != step:

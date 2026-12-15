@@ -89,7 +89,7 @@ def _register_builtins():
     from openwam.dataloader.ewm_action_only import PiperActionOnlyDataset
     from openwam.dataloader.ewm_piper_action_multitask import PiperMultiTaskActionDataset
     from openwam.dataloader.ewm_piper_multitask import PiperMultiTaskDataset
-    from openwam.dataloader.ewm_piper_rgb_multitask import PiperMultiTaskRGBActionDataset
+    from openwam.dataloader.ewm_piper_rgb_multitask import PiperMultiTaskRGBActionDataset, PiperMultiTaskRGBActionEventDataset
     from openwam.dataloader.robocasa365 import MultiTaskRoboCasa365Dataset
     from openwam.dataloader.robocasa_gr1 import MultiRoboCasaGR1Dataset
     from openwam.dataloader.robocoin import MultiRobotCOINDataset
@@ -121,6 +121,7 @@ def _register_builtins():
     register_dataset("ewm_piper_action_only")(PiperActionOnlyDataset)
     register_dataset("ewm_piper_multitask_action_only")(PiperMultiTaskActionDataset)
     register_dataset("ewm_piper_multitask")(PiperMultiTaskDataset)
+    register_dataset("ewm_piper_multitask_rgb_action_event")(PiperMultiTaskRGBActionEventDataset)
     register_dataset("ewm_piper_multitask_rgb_action")(PiperMultiTaskRGBActionDataset)
 
 

@@ -22,7 +22,7 @@ from openwam.model.architectures.ewm import EWMModel
 from openwam.dataloader.ewm_event_only import EWMMixedEventOnlyDataset
 from openwam.dataloader.ewm_source_batch_sampler import SourceHomogeneousBatchSampler
 from openwam.dataloader.ewm_rgb_action import PiperRGBActionDataset
-from openwam.dataloader.ewm_piper_rgb_multitask import PiperMultiTaskRGBActionDataset
+from openwam.dataloader.ewm_piper_rgb_multitask import PiperMultiTaskRGBActionDataset, PiperMultiTaskRGBActionEventDataset
 from openwam.dataloader.ewm_action_only import PiperActionOnlyDataset
 from openwam.dataloader.ewm_piper_action_multitask import PiperMultiTaskActionDataset
 from openwam.train.utils.seeding import seed_everything
@@ -165,6 +165,9 @@ def train(cfg, *, dataset=None, model=None, accelerator=None):
         if str(getattr(cfg.model, "type", "ewm")) != "ewm":
             raise ValueError("EWM training requires model.type=ewm")
         model = EWMModel.from_config(cfg.model)
+        if cfg.model.get("expert_init_seed") is not None:
+            # Keep training noise and data RNG independent of model size.
+            seed_everything(int(cfg.project.seed), rank=accelerator.process_index)
     init_policy = getattr(t, "init_policy_checkpoint", None)
     if init_policy:
         if resume_path:
@@ -177,9 +180,13 @@ def train(cfg, *, dataset=None, model=None, accelerator=None):
         del initial
     if isinstance(dataset, EWMMixedEventOnlyDataset) and getattr(model, "training_mode", "joint") != "event_only":
         raise ValueError("ewm_mixed_event_only requires model.training_mode=event_only")
-    rgb_mode = getattr(model, "training_mode", "joint") == "rgb_action"
+    diff_mode = getattr(model, "training_mode", "joint") == "rgb_diff_action"
+    event_conditioned_rgb = getattr(model, "training_mode", "joint") == "rgb_action_event"
+    if (event_conditioned_rgb or diff_mode) != isinstance(dataset, PiperMultiTaskRGBActionEventDataset):
+        raise ValueError("RGB-action with Event requires aligned current event observations")
+    rgb_mode = getattr(model, "training_mode", "joint") in ("rgb_action", "rgb_action_event")
     action_only = getattr(model, "training_mode", "joint") == "action_only"
-    if rgb_mode != isinstance(dataset, (PiperRGBActionDataset, PiperMultiTaskRGBActionDataset)):
+    if (rgb_mode or diff_mode) != isinstance(dataset, (PiperRGBActionDataset, PiperMultiTaskRGBActionDataset)):
         raise ValueError("rgb_action mode requires the Piper RGB-action dataloader, and vice versa")
     if action_only != isinstance(dataset, (PiperActionOnlyDataset, PiperMultiTaskActionDataset)):
         raise ValueError("action_only mode requires the Piper action-only dataloader, and vice versa")
@@ -324,10 +331,12 @@ def train(cfg, *, dataset=None, model=None, accelerator=None):
                     state_dir, step, epoch, skip_batches)
     model.train()
     optimizer.zero_grad()
-    video_loss_key = "loss_rgb" if rgb_mode else "loss_event"
+    visual_name = "rgb_diff" if diff_mode else "rgb" if rgb_mode else "event"
+    video_loss_key = f"loss_{visual_name}"
     metric_keys = (("loss", "loss_action") if action_only else
                    ("loss", video_loss_key, "loss_action", "latent_flow_mse", "latent_x0_mse"))
     diagnostic_keys = (("action_x0_mse", "action_x0_mae") if action_only else
+                       ("rgb_diff_x0_mse", "rgb_diff_x0_mae") if diff_mode else
                        ("rgb_x0_mse", "rgb_x0_mae", "rgb_x0_psnr") if rgb_mode else
                        ("voxel_x0_mse", "voxel_x0_active_mse", "voxel_x0_inactive_mse",
                         "event_precision", "event_recall", "event_f1",
@@ -422,7 +431,7 @@ def train(cfg, *, dataset=None, model=None, accelerator=None):
                 write_debug_loss_row(
                     str(output),
                     labels=([("action", "loss_action")] if action_only else
-                            [("rgb" if rgb_mode else "event", "loss_video"), ("action", "loss_action")]),
+                            [(visual_name, "loss_video"), ("action", "loss_action")]),
                     # The shared debug CSV has a legacy loss_video column;
                     # zero is only a schema placeholder, not a computed loss.
                     metrics=dict(metrics, loss_video=0.0) if action_only else metrics,
@@ -434,7 +443,7 @@ def train(cfg, *, dataset=None, model=None, accelerator=None):
                 )
                 if should_diagnose:
                     event_log = output / ("action_metrics.csv" if action_only else
-                                          "rgb_metrics.csv" if rgb_mode else "event_metrics.csv")
+                                          f"{visual_name}_metrics.csv")
                     diagnostic_loss_keys = ("loss_action",) if action_only else metric_keys[3:]
                     write_header = not event_log.exists()
                     with event_log.open("a", newline="") as handle:
@@ -445,6 +454,10 @@ def train(cfg, *, dataset=None, model=None, accelerator=None):
                     if action_only:
                         logger.info("step=%d action=%.6f action_x0_mse=%.6f action_x0_mae=%.6f",
                                     step, metrics["loss_action"], metrics["action_x0_mse"], metrics["action_x0_mae"])
+                    elif diff_mode:
+                        logger.info("step=%d latent_flow=%.6f action=%.6f rgb_diff_x0_mse=%.6f rgb_diff_x0_mae=%.6f",
+                                    step, metrics["latent_flow_mse"], metrics["loss_action"],
+                                    metrics["rgb_diff_x0_mse"], metrics["rgb_diff_x0_mae"])
                     elif rgb_mode:
                         logger.info(
                             "step=%d latent_flow=%.6f action=%.6f rgb_x0_mse=%.6f rgb_x0_psnr=%.2f",
@@ -461,7 +474,7 @@ def train(cfg, *, dataset=None, model=None, accelerator=None):
                 else:
                     logger.info(
                         "step=%d total=%.6f %s=%.6f action=%.6f grad_norm=%.6f",
-                        step, metrics["loss_total"], "rgb" if rgb_mode else "event",
+                        step, metrics["loss_total"], visual_name,
                         metrics[video_loss_key], metrics["loss_action"], metrics["grad_norm"],
                     )
                 if run is not None:
@@ -489,7 +502,10 @@ def train(cfg, *, dataset=None, model=None, accelerator=None):
                     temporary = output / "checkpoint.tmp"
                     torch.save(
                         dict(
-                            format=("ewm_action_only_v2" if action_only else "ewm_rgb_action_latent_v1" if rgb_mode else "ewm_wan_latent_v2"),
+                            format=("ewm_action_only_v2" if action_only else
+                                    "ewm_rgb_diff_action_latent_v1" if diff_mode else
+                                    "ewm_rgb_action_event_latent_v1" if event_conditioned_rgb else
+                                    "ewm_rgb_action_latent_v1" if rgb_mode else "ewm_wan_latent_v2"),
                             model=policy_model.policy_state_dict(state),
                             model_config=OmegaConf.to_container(cfg.model, resolve=True),
                             step=step,

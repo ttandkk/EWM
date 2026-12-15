@@ -15,10 +15,11 @@
 # All optimizer, schedule, model geometry, BF16, W&B and checkpoint defaults match joint.
 set -euo pipefail
 
-ROOT=/projects/hdd/myproject/CVPR2027
+ROOT=${EWM_PROJECT_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
+export EWM_PROJECT_ROOT="$ROOT"
 OPENWAM="$ROOT/OpenWAM"
 ENV_BIN="$ROOT/envs/openwam/bin"
-TORCHRUN="$ENV_BIN/torchrun"
+TORCHRUN=${TORCHRUN:-$ENV_BIN/torchrun}
 
 # Distributed launch and run identity.
 if [[ "${TRAINING_MODE:-rgb_action}" != rgb_action ]]; then
@@ -149,9 +150,9 @@ if (( CHUNK_SIZE % (EVENT_TEMPORAL_COMPRESSION * EVENT_TEMPORAL_DOWNSAMPLE) != 0
   exit 2
 fi
 if [[ "$VOXEL_BINS" != 1 || "$EVENT_TEMPORAL_COMPRESSION" != 4 ]] ||
-   (( EVENT_PATCH_SIZE != 2 && EVENT_PATCH_SIZE != 4 && EVENT_PATCH_SIZE != 8 )) ||
+   (( EVENT_PATCH_SIZE != 2 && EVENT_PATCH_SIZE != 4 && EVENT_PATCH_SIZE != 8 && EVENT_PATCH_SIZE != 16 && EVENT_PATCH_SIZE != 32 )) ||
    (( EVENT_SPATIAL_COMPRESSION != CODEC_SPATIAL_STRIDE * EVENT_PATCH_SIZE )); then
-  echo 'RGB joint codec requires bins=1 metadata, temporal stride=4 and a matching latent patch2/4/8.' >&2
+  echo 'RGB joint codec requires bins=1 metadata, temporal stride=4 and a matching latent patch2/4/8/16/32.' >&2
   exit 2
 fi
 EVENT_VAE_PATH=${EWM_VAE_PATH:-$DEFAULT_VAE_PATH}

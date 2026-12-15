@@ -1,0 +1,15 @@
+defaults:
+- train_ewm_sp4
+- _self_
+model:
+  event_codec_impl: leanvae16_rgb_joint
+  training_mode: rgb_action_event
+dataloader:
+  type: ewm_piper_multitask_rgb_action_event
+project:
+  wandb:
+    project: CVPR2027-EWM
+    run_name: ewm-rgb-action-event-medium-sp4
+    entity: null
+training:
+  output_path: ${oc.env:EWM_EIGHT_OUTPUT,outputs/ewm_sp4_rgb_action_event_medium}

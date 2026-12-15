@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import torch
@@ -13,6 +14,7 @@ from openwam.model.architectures.lean_rgb_codec import LeanRGBCodec
 from openwam.model.architectures.temporal_supervision import (
     temporal_mask, expand_time, masked_mean, pad_future_frames)
 from openwam.model.architectures.temporal_sampling import TemporalSampling
+from openwam.model.architectures.rgb_difference import bipolar_difference
 from torch import Tensor, nn
 
 from openwam.model.action_backbone.components import RMSNorm, TimestepEmbedding, TimestepModulation, sinusoidal_embedding_1d
@@ -147,15 +149,16 @@ class _EWMBranch(nn.Module):
 class EWMJointBlock(nn.Module):
     """Independent experts, full mixed self-attention, external context, FFN."""
 
-    def __init__(self, dim=768, heads=8, action_hidden_dim=512, *, action_only=False):
+    def __init__(self, dim=768, heads=8, action_hidden_dim=512, *, visual_hidden_dim=None, action_only=False):
         super().__init__()
         if heads <= 0 or dim % heads or (dim // heads) % 8:
             raise ValueError("shared head dimension must be divisible by 8")
-        if action_hidden_dim <= 0:
-            raise ValueError("action hidden dimension must be positive")
+        visual_hidden_dim = dim if visual_hidden_dim is None else visual_hidden_dim
+        if min(action_hidden_dim, visual_hidden_dim) <= 0:
+            raise ValueError("expert hidden dimensions must be positive")
         self.heads = heads
         # OpenWAM MoT: residual widths may differ while Q/K/V share geometry.
-        self.event = None if action_only else _EWMBranch(dim, heads, dim, dim)
+        self.event = None if action_only else _EWMBranch(visual_hidden_dim, heads, dim, dim)
         self.action = _EWMBranch(action_hidden_dim, heads, dim, dim)
 
     def forward(self, event, action, t, context, mask, event_coords, action_coords,
@@ -349,7 +352,8 @@ class EWMModel(nn.Module):
                  voxel_bins=1, event_spatial_compression=32, event_patch_size=None, event_temporal_compression=4,
                  event_temporal_downsample=1, event_horizon=None,
                  event_camera_mode="wrist_only", diagnostic_occupancy_threshold=1/30,
-                 diagnostic_samples=1, training_mode="joint"):
+                 diagnostic_samples=1, training_mode="joint", visual_hidden_dim=None,
+                 expert_init_seed=None, rgb_diff_clip=None):
         super().__init__()
         if layers <= 0 or not 0 <= gradient_checkpointing_skip_first_blocks <= layers:
             raise ValueError("invalid layers or gradient checkpointing skip count")
@@ -364,15 +368,25 @@ class EWMModel(nn.Module):
             # Older checkpoint configs recorded only the total spatial stride.
             event_patch_size = event_spatial_compression // spatial_stride
         if (voxel_bins != 1 or event_temporal_compression != temporal_stride or
-                event_patch_size not in (2, 4, 8) or
+                event_patch_size not in (2, 4, 8, 16, 32) or
                 event_spatial_compression != spatial_stride * event_patch_size):
-            raise ValueError("EWM requires bins1, matching codec temporal stride and latent patch2/4/8 with matching total spatial stride; dense codecs were removed")
+            raise ValueError("EWM requires bins1, matching codec temporal stride and latent patch2/4/8/16/32 with matching total spatial stride; dense codecs were removed")
         self.event_codec_impl = event_codec_impl
-        if training_mode not in ("joint", "event_only", "rgb_action", "action_only"):
-            raise ValueError("training_mode must be 'joint', 'event_only', 'rgb_action', or 'action_only'")
-        if (training_mode == "rgb_action") != (event_codec_impl == "leanvae16_rgb_joint"):
+        self.predicts_rgb = training_mode in ("rgb_action", "rgb_action_event")
+        self.rgb_from_event = training_mode == "rgb_action_event"
+        self.predicts_diff = training_mode == "rgb_diff_action"
+        self.rgb_diff_clip = rgb_diff_clip
+        if self.predicts_diff:
+            if event_codec_impl != "leanvae16_joint":
+                raise ValueError("RGB-Diff uses the bipolar LeanVAE event codec")
+            if rgb_diff_clip is None or not math.isfinite(rgb_diff_clip) or rgb_diff_clip <= 0:
+                raise ValueError("RGB-Diff requires a fixed positive grayscale clip")
+        if training_mode not in ("joint", "event_only", "rgb_action", "rgb_action_event", "rgb_diff_action", "action_only"):
+            raise ValueError("unsupported EWM training mode")
+        if self.predicts_rgb != (event_codec_impl == "leanvae16_rgb_joint"):
             raise ValueError("rgb_action mode requires the leanvae16_rgb_joint codec")
         self.training_mode = training_mode
+        visual_hidden_dim = dim if visual_hidden_dim is None else visual_hidden_dim
         self.latent_channels = channels
         self.latent_patch_size = int(event_patch_size)
         if event_camera_mode not in ("dual", "wrist_only", "global_only") or dino_injection_interval <= 0:
@@ -404,23 +418,34 @@ class EWMModel(nn.Module):
             event_codec = codec_class(event_vae_path, **options)
         if event_codec is not None and (event_codec.latent_channels != channels or event_codec.spatial_compression != spatial_stride or
                 event_codec.mode != ("joint" if temporal_stride == 4 else "frame") or
-                (training_mode == "rgb_action" and not isinstance(event_codec, LeanRGBCodec))):
+                (self.predicts_rgb and not isinstance(event_codec, LeanRGBCodec))):
             raise ValueError("event codec does not match configured representation")
         self.event_codec = event_codec.requires_grad_(False).eval() if event_codec is not None else None
         self.event_input = self.event_head = None
         self.register_parameter("camera", None)
         if training_mode != "action_only":
-            self.event_input = nn.Conv2d(channels, dim, kernel_size=self.latent_patch_size, stride=self.latent_patch_size)
-            self.event_head = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, channels * self.latent_patch_size ** 2))
+            self.event_input = nn.Conv2d(channels, visual_hidden_dim, kernel_size=self.latent_patch_size, stride=self.latent_patch_size)
+            self.event_head = nn.Sequential(nn.LayerNorm(visual_hidden_dim),
+                                            nn.Linear(visual_hidden_dim, channels * self.latent_patch_size ** 2))
         self.state_mlp = nn.Sequential(nn.Linear(8, action_hidden_dim), nn.SiLU(), nn.Linear(action_hidden_dim, action_hidden_dim))
         self.action_mlp = nn.Sequential(nn.Linear(7, action_hidden_dim), nn.SiLU(), nn.Linear(action_hidden_dim, action_hidden_dim))
         self.action_head = nn.Sequential(nn.LayerNorm(action_hidden_dim), nn.Linear(action_hidden_dim, 7))
         if training_mode != "action_only":
-            self.camera = nn.Parameter(torch.randn(self.num_event_cameras, dim) * .02)
+            self.camera = nn.Parameter(torch.randn(self.num_event_cameras, visual_hidden_dim) * .02)
         self.blocks = nn.ModuleList([
-            EWMJointBlock(dim, heads, action_hidden_dim, action_only=training_mode == "action_only")
+            EWMJointBlock(dim, heads, action_hidden_dim, visual_hidden_dim=visual_hidden_dim,
+                          action_only=training_mode == "action_only")
             for _ in range(layers)
         ])
+        if expert_init_seed is not None:
+            # Match Action Expert initialization across runs with the same action width.
+            with torch.random.fork_rng(devices=[]):
+                torch.random.default_generator.manual_seed(expert_init_seed)
+                for root in (self.state_mlp, self.action_mlp, self.action_head,
+                             *(block.action for block in self.blocks)):
+                    for module in root.modules():
+                        if isinstance(module, (nn.Linear, nn.LayerNorm)):
+                            module.reset_parameters()
         if self.training_mode == "event_only":
             # DDP must not track permanently unused action parameters.
             for module in (self.state_mlp, self.action_mlp, self.action_head,
@@ -655,9 +680,9 @@ class EWMModel(nn.Module):
 
     def forward(self, batch, *, context=None, t=None, event_noise=None, action_noise=None, diagnostics=False,
                 profile_timing=False):
-        if self.training_mode in ("joint", "event_only"):
+        if self.training_mode in ("joint", "event_only", "rgb_action_event", "rgb_diff_action"):
             batch = self._normalize_event_counts(batch)
-        rgb_mode = self.training_mode == "rgb_action"
+        rgb_mode = self.predicts_rgb
         action_only = self.training_mode == "action_only"
         obs_key, future_key = (("action", None) if action_only else
                                ("obs_rgb", "future_rgb") if rgb_mode else ("obs_voxel", "future_voxel"))
@@ -702,8 +727,14 @@ class EWMModel(nn.Module):
                 result["_profile"] = timings
             return result
 
-        future_valid = temporal_mask(batch, "future_valid_mask", batch[future_key])
-        future_target = pad_future_frames(batch[obs_key], batch[future_key], future_valid)
+        # Only the future labels change. The causal codec still starts with real Event[k].
+        if self.predicts_diff:
+            future = bipolar_difference(batch["obs_rgb"], batch["future_rgb"], self.rgb_diff_clip)
+        else:
+            future = batch[future_key]
+        future_valid = temporal_mask(batch, "future_valid_mask", future)
+        future_target = pad_future_frames(batch[obs_key], future, future_valid)
+        del future
         horizon = future_target.shape[1]
         expected_horizon = self.event_prediction_horizon(
             action_target.shape[1] if action_target is not None else horizon)
@@ -719,6 +750,9 @@ class EWMModel(nn.Module):
             else:
                 clean_event = self.event_codec.encode(future_target)
                 observed = self.event_codec.encode(batch[obs_key][:, None])[:, 0]
+        decode_anchor = observed
+        if self.rgb_from_event:
+            observed = self.event_codec.encode_event_observation(batch["obs_voxel"])
         if latent_time_valid is not None:
             clean_event = torch.where(expand_time(latent_time_valid, clean_event), clean_event, 0)
         mark("vae_encode")
@@ -753,14 +787,14 @@ class EWMModel(nn.Module):
             x0 = e.float() - t.reshape(-1, 1, 1, 1, 1, 1).float() * ev.float()
             latent_error = (x0 - clean_event.float()).square()
             latent_mse = masked_mean(latent_error, latent_valid)
-        target_loss_key = "loss_rgb" if rgb_mode else "loss_event"
+        target_loss_key = "loss_rgb_diff" if self.predicts_diff else "loss_rgb" if rgb_mode else "loss_event"
         result = {"loss": event_loss + action_loss, target_loss_key: event_loss,
                   "loss_action": action_loss, "latent_flow_mse": event_loss.detach(),
                   "latent_x0_mse": latent_mse}
         if diagnostics:
             with torch.no_grad():
                 n = min(self.diagnostic_samples, x0.shape[0])
-                pred = self._decode_future(observed[:n], x0[:n])
+                pred = self._decode_future(decode_anchor[:n], x0[:n])
                 target = future_target[:n]
                 frame_valid = (self.temporal_sampling.frame_mask(latent_time_valid[:n], horizon)
                                if latent_time_valid is not None else None)
@@ -770,7 +804,12 @@ class EWMModel(nn.Module):
                     pred, target = pred.index_select(1, indices), target.index_select(1, indices)
                     if frame_valid is not None:
                         frame_valid = frame_valid.index_select(1, indices)
-                if rgb_mode:
+                if self.predicts_diff:
+                    mask = expand_time(frame_valid, pred) if frame_valid is not None else None
+                    error = pred - target
+                    result.update(rgb_diff_x0_mse=masked_mean(error.square(), mask),
+                                  rgb_diff_x0_mae=masked_mean(error.abs(), mask))
+                elif rgb_mode:
                     target = target.float() / 255.0
                     error = (pred - target).square()
                     mask = expand_time(frame_valid, error) if frame_valid is not None else None
@@ -819,7 +858,7 @@ class EWMModel(nn.Module):
         """Backward Euler; single-expert modes return only their active modality."""
         from openwam.model.video_backbone.cosmos_predict25.scheduler import CosmosFlowSchedulerAdapter
 
-        if self.training_mode in ("joint", "event_only"):
+        if self.training_mode in ("joint", "event_only", "rgb_action_event", "rgb_diff_action"):
             batch = self._normalize_event_counts(batch)
         action_only = self.training_mode == "action_only"
         if horizon <= 0 or num_steps <= 0:
@@ -843,7 +882,10 @@ class EWMModel(nn.Module):
             predict = self.predict_velocity if inference_velocity is None else inference_velocity
             ctx = self._context(batch, context)
             context_kv = self.prepare_context_kv(ctx) if cache_context_kv else None
-            observed = None if action_only else self.event_codec.encode(obs[:, None])[:, 0]
+            if self.rgb_from_event:
+                observed = self.event_codec.encode_event_observation(obs)
+            else:
+                observed = None if action_only else self.event_codec.encode(obs[:, None])[:, 0]
             e = (None if action_only else torch.randn(
                 (b, self.temporal_sampling.future_slices(event_horizon), *observed.shape[1:]),
                 device=obs.device, dtype=torch.float32, generator=generator))
@@ -860,17 +902,19 @@ class EWMModel(nn.Module):
                 if a is not None:
                     a = scheduler.step(av, timestep, a)
             result = {} if action_only else {"future_latent": e}
+            decode_anchor = observed
+            if self.rgb_from_event and (decode_future or return_observed_latent):
+                decode_anchor = self.event_codec.encode(batch["obs_rgb"][:, None])[:, 0]
             if return_observed_latent and not action_only:
-                # Reuse the exact condition used for sampling during post-trial decoding.
-                result["observed_latent"] = observed
+                result["observed_latent"] = decode_anchor
             if a is not None:
                 if normalizer is None:
                     raise ValueError("action sampling requires an action normalizer")
                 a = a.clamp(-1, 1)
                 result.update(action=normalizer.denormalize_action(a), action_normalized=a)
             if decode_future and not action_only:
-                key = "future_rgb" if self.training_mode == "rgb_action" else "future_voxel"
-                result[key] = self._decode_future(observed, e)
+                key = "future_rgb_diff" if self.predicts_diff else "future_rgb" if self.predicts_rgb else "future_voxel"
+                result[key] = self._decode_future(decode_anchor, e)
             return result
         finally:
             if was_training:

@@ -10,6 +10,10 @@ from .lean_event_codec import LeanEventCodec
 class LeanRGBCodec(LeanEventCodec):
     """[B,T,camera,3,H,W] RGB uint8 or float [0,1] <-> LeanVAE latents."""
 
+    def encode_event_observation(self, voxel: Tensor) -> Tensor:
+        """Apply the original OFF/ON mapping using the same frozen VAE weights."""
+        return super().encode(voxel[:, None])[:, 0]
+
     @torch.no_grad()
     def encode(self, rgb: Tensor) -> Tensor:
         if rgb.ndim != 6 or rgb.shape[3] != 3:

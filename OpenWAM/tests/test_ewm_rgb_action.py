@@ -29,7 +29,7 @@ from tests.test_ewm_model import FakeLeanVAE, small_model
 
 ROOT = Path(__file__).resolve().parents[1]
 LAUNCHER = ROOT / "scripts/train_ewm/train_ewm_rgb_action.sh"
-DATA = ROOT.parent / "datasets/piper_stack_fronttight_v3_50/job177683"
+DATA = Path(os.environ.get("EWM_DATASET_DIR", ROOT.parent / "datasets/piper_conveyor"))
 
 
 def rgb_config(overrides=()):
@@ -37,10 +37,17 @@ def rgb_config(overrides=()):
         return compose(config_name="train_ewm_rgb_action_piper", overrides=list(overrides))
 
 
-def launcher_command(output, **options):
+def launcher_command(output, launcher=LAUNCHER, **options):
+    dataset = output.parent / "export"
+    meta = dataset / "meta"
+    meta.mkdir(parents=True, exist_ok=True)
+    (meta / "ewm_normalization_stats.json").write_text("{}")
+    (meta / "piper_temporal_contract.json").write_text(json.dumps(
+        {"temporal_contract": "aligned_event_frame_pre_action_v1"}))
     environment = {"PATH": os.environ["PATH"], "DRY_RUN": "true", "SLURM_JOB_ID": "991234",
+                   "DATASET_DIR": str(dataset), "EWM_VAE_PATH": str(output.parent),
                    "OUTPUT_DIR": str(output), **{key: str(value) for key, value in options.items()}}
-    return subprocess.run(["bash", str(LAUNCHER)], env=environment, text=True, capture_output=True)
+    return subprocess.run(["bash", str(launcher)], env=environment, text=True, capture_output=True)
 
 
 def test_rgb_launcher_matches_event_action_production_config(tmp_path):
@@ -64,8 +71,22 @@ def test_rgb_launcher_matches_event_action_production_config(tmp_path):
     assert cfg.project.wandb.project == "CVPR2027-EWM"
     assert "WANDB_MODE=${WANDB_MODE:-online}" in LAUNCHER.read_text()
     baseline = ROOT / "outputs/ewm_lean16_p4_d768_a512_dual_ada2_80k/job179463/config.yaml"
-    assert baseline.is_file(), "the referenced production baseline must remain available"
-    expected = OmegaConf.to_container(OmegaConf.load(baseline), resolve=True)
+    # A source checkout has no historical job outputs. Compare the two real
+    # launch commands with identical explicit input paths in every environment.
+    joint = launcher_command(output, LAUNCHER.with_name("train_ewm.sh"))
+    assert joint.returncode == 0, joint.stderr
+    assert not output.exists()
+    joint_args = shlex.split(joint.stdout)
+    index = joint_args.index("--config-name")
+    with initialize_config_dir(version_base=None, config_dir=str(ROOT / "configs")):
+        joint_cfg = compose(config_name=joint_args[index+1], overrides=joint_args[index+2:])
+    expected = OmegaConf.to_container(joint_cfg, resolve=True)
+    if baseline.is_file():
+        archived = OmegaConf.to_container(OmegaConf.load(baseline), resolve=True)
+        for group, keys in {"model": ("dim", "action_hidden_dim", "layers", "heads", "event_patch_size"),
+                            "training": ("learning_rate", "batch_size", "max_steps", "mixed_precision")}.items():
+            for key in keys:
+                assert archived[group][key] == expected[group][key]
     actual = OmegaConf.to_container(cfg, resolve=True)
     # Only representation/data mode, event I/O and run identity may differ.
     del actual["model"]["training_mode"]
@@ -150,7 +171,10 @@ def test_rgb_dataset_projects_only_state_action_and_aligns_future_rows(tmp_path,
 
 
 def test_real_piper_rgb_action_sample_matches_joint_actions_and_current_images(monkeypatch):
+    if not DATA.is_dir() and "EWM_DATASET_DIR" not in os.environ:
+        pytest.skip("set EWM_DATASET_DIR to an aligned Piper export for the data integration test")
     assert DATA.is_dir()
+    monkeypatch.setenv("EWM_DATASET_DIR", str(DATA))
     from openwam.dataloader.registry import build_dataset
 
     cfg = rgb_config(["dataloader.event_camera_mode=dual", "model.event_camera_mode=dual",

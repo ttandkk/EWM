@@ -9,6 +9,8 @@ def normalize_policy_payload(payload):
     accepted = {
         'joint': {'ewm_wan_latent_v2', 'ewm_rgb_event_memory_120hz_v2'},
         'event_only': {'ewm_wan_latent_v2', 'ewm_rgb_event_memory_120hz_v2'},
+        'rgb_diff_action': {'ewm_rgb_diff_action_latent_v1'},
+        'rgb_action_event': {'ewm_rgb_action_event_latent_v1'},
         'rgb_action': {'ewm_rgb_action_latent_v1'},
         'action_only': {'ewm_action_only_v1', 'ewm_action_only_v2'},
     }

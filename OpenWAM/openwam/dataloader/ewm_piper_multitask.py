@@ -82,6 +82,7 @@ class PiperMultiTaskDataset(Dataset):
         self.voxel_bins = int(get_cfg(config, 'voxel_bins', 1))
         self.event_camera_mode = str(get_cfg(config, 'event_camera_mode', 'dual'))
         cache = Path(get_cfg(config, 'cache_root'))
+        use_event_frame_cache = bool(get_cfg(config, 'use_event_frame_cache', True))
         self.datasets = []
         for task in self.tasks:
             directory = root / 'datasets' / f'piper_{task}'
@@ -99,7 +100,7 @@ class PiperMultiTaskDataset(Dataset):
                 event_cache_size=int(get_cfg(config, 'event_cache_size', 8)),
                 observation_row_offset=0, gpu_voxelization=False,
                 normalization_stats_path=stats,
-                event_frame_cache_dir=cache / f'piper_{task}' / 'event_frames',
+                event_frame_cache_dir=(cache / f'piper_{task}' / 'event_frames' if use_event_frame_cache else None),
                 rgb_decode_backend=str(get_cfg(config, 'rgb_decode_backend', 'pyav')),
                 current_dino_path=get_cfg(config, 'current_dino_path'),
                 compact_events=bool(get_cfg(config, 'compact_events', False)),

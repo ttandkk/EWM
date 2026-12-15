@@ -1,0 +1,19 @@
+defaults:
+- train_ewm_sp4
+- _self_
+model:
+  action_hidden_dim: 896
+  event_codec_impl: leanvae16_rgb_joint
+  visual_hidden_dim: 1280
+  training_mode: rgb_action
+dataloader:
+  type: ewm_piper_multitask_rgb_action
+  compact_events: false
+  use_event_frame_cache: false
+project:
+  wandb:
+    project: CVPR2027-EWM
+    run_name: ewm-rgb-action-large-sp4
+    entity: null
+training:
+  output_path: ${oc.env:EWM_EIGHT_OUTPUT,outputs/ewm_sp4_rgb_action_large}

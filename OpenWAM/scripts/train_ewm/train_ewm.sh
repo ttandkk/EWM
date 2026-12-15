@@ -17,10 +17,11 @@
 #     /projects/hdd/myproject/CVPR2027/OpenWAM/scripts/train_ewm/train_ewm.sh
 set -euo pipefail
 
-ROOT=/projects/hdd/myproject/CVPR2027
+ROOT=${EWM_PROJECT_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
+export EWM_PROJECT_ROOT="$ROOT"
 OPENWAM="$ROOT/OpenWAM"
 ENV_BIN="$ROOT/envs/openwam/bin"
-TORCHRUN="$ENV_BIN/torchrun"
+TORCHRUN=${TORCHRUN:-$ENV_BIN/torchrun}
 
 # Distributed launch and run identity.
 TRAINING_MODE=${TRAINING_MODE:-joint}
@@ -165,9 +166,9 @@ if [[ "$TRAINING_MODE" == joint ]] && (( CHUNK_SIZE % (EVENT_TEMPORAL_COMPRESSIO
   exit 2
 fi
 if [[ "$VOXEL_BINS" != 1 || "$EVENT_TEMPORAL_COMPRESSION" != 4 ]] ||
-   (( EVENT_PATCH_SIZE != 2 && EVENT_PATCH_SIZE != 4 && EVENT_PATCH_SIZE != 8 )) ||
+   (( EVENT_PATCH_SIZE != 2 && EVENT_PATCH_SIZE != 4 && EVENT_PATCH_SIZE != 8 && EVENT_PATCH_SIZE != 16 && EVENT_PATCH_SIZE != 32 )) ||
    (( EVENT_SPATIAL_COMPRESSION != CODEC_SPATIAL_STRIDE * EVENT_PATCH_SIZE )); then
-  echo 'Joint codec requires bins=1, temporal stride=4 and a matching latent patch2/4/8.' >&2
+  echo 'Joint codec requires bins=1, temporal stride=4 and a matching latent patch2/4/8/16/32.' >&2
   exit 2
 fi
 EVENT_VAE_PATH=${EWM_VAE_PATH:-$DEFAULT_VAE_PATH}
@@ -177,9 +178,6 @@ elif [[ ! -d "$EVENT_VAE_PATH" ]]; then
   echo "Missing pretrained VAE directory: $EVENT_VAE_PATH" >&2
   exit 2
 fi
-
-mkdir -p "$OUTPUT_DIR"
-cd "$OPENWAM"
 
 ARGS=(
   training.max_steps="$MAX_STEPS"
@@ -247,4 +245,11 @@ if [[ -n "$WANDB_ENTITY" ]]; then
   ARGS+=(project.wandb.entity="$WANDB_ENTITY")
 fi
 
+if [[ "${DRY_RUN:-false}" == true ]]; then
+  printf '%q ' "$TORCHRUN" --standalone --nproc_per_node="$NUM_GPUS" scripts/train_ewm/train_ewm.py --config-name "$TRAIN_CONFIG" "${ARGS[@]}"
+  printf '\n'
+  exit 0
+fi
+mkdir -p "$OUTPUT_DIR"
+cd "$OPENWAM"
 exec "$TORCHRUN" --standalone --nproc_per_node="$NUM_GPUS" scripts/train_ewm/train_ewm.py --config-name "$TRAIN_CONFIG" "${ARGS[@]}"

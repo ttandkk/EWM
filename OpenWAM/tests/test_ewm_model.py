@@ -422,13 +422,13 @@ class FakeLeanVAE(nn.Module):
         return x[:,:,0] if is_image else x
 
 
-@pytest.mark.parametrize('patch',[2,4,8])
+@pytest.mark.parametrize('patch',[2,4,8,16,32])
 def test_lean_codec_training_sampling_and_policy(patch):
     from openwam.model.architectures.lean_event_codec import LeanEventCodec
     codec = LeanEventCodec(vae=FakeLeanVAE(), batch_size=1)
     m = small_model(event_codec_impl='leanvae16_joint',event_temporal_compression=4,
                     event_spatial_compression=8*patch,event_patch_size=patch,event_codec=codec,event_camera_mode='dual')
-    resolution = 64 if patch == 8 else 32
+    resolution = max(32, 8 * patch)
     batch = small_batch(4,cameras=2,resolution=resolution)
     # Channel/camera/batch order, range mapping and frozen BF16 under outer autocast.
     video = torch.cat((batch['obs_voxel'][:,None],batch['future_voxel']),1)
@@ -455,6 +455,40 @@ def test_lean_codec_training_sampling_and_policy(patch):
     assert not any(k.startswith('event_codec.') for k in state)
     m.load_policy_state_dict(state)
     with pytest.raises(RuntimeError):small_model().load_policy_state_dict(state)
+
+
+@pytest.mark.parametrize('patch', [16, 32])
+@pytest.mark.parametrize('mode', ['joint', 'rgb_action'])
+@pytest.mark.parametrize('downsample', [1, 2])
+def test_large_patch_full_latent_grid_preserves_horizon_and_camera_layout(patch, mode, downsample):
+    from openwam.model.architectures.lean_event_codec import LeanEventCodec
+    from openwam.model.architectures.lean_rgb_codec import LeanRGBCodec
+
+    rgb = mode == 'rgb_action'
+    codec = (LeanRGBCodec if rgb else LeanEventCodec)(vae=FakeLeanVAE())
+    model = EWMModel(dim=16, action_hidden_dim=16, heads=2, layers=1,
+                     event_codec_impl='leanvae16_rgb_joint' if rgb else 'leanvae16_joint',
+                     event_codec=codec, training_mode=mode, event_camera_mode='dual',
+                     event_temporal_downsample=downsample,
+                     event_patch_size=patch, event_spatial_compression=8 * patch)
+    observed = torch.randn(1, 2, 16, 32, 32)
+    future_slices = 24 // (4 * downsample)
+    future = torch.randn(1, future_slices, 2, 16, 32, 32)
+    action = torch.randn(1, 24, 7)
+    context = (torch.randn(1, 5, 16), torch.ones(1, 5, dtype=torch.bool))
+    seen = []
+    model.blocks[0].register_forward_pre_hook(lambda module, args: seen.append(args[0].shape[1]))
+    velocity, action_velocity = model.predict_velocity(
+        observed, torch.zeros(1, 8), future, action, torch.ones(1), context)
+    assert seen == [(future_slices + 1) * 2 * (32 // patch) ** 2]
+    assert velocity.shape == future.shape and action_velocity.shape == action.shape
+    assert torch.isfinite(velocity).all() and torch.isfinite(action_velocity).all()
+    (velocity.square().mean() + action_velocity.square().mean()).backward()
+    assert model.event_input.weight.grad is not None
+    assert model.event_head[1].weight.grad is not None
+    with pytest.raises(ValueError, match='invalid latent grid'):
+        model.predict_velocity(observed[..., :-1], torch.zeros(1, 8), future[..., :-1],
+                               action, torch.ones(1), context)
 
 
 def test_lean_model_configuration_composes_without_wan_override():

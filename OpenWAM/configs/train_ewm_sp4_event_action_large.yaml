@@ -1,0 +1,13 @@
+defaults:
+- train_ewm_sp4
+- _self_
+model:
+  action_hidden_dim: 896
+  visual_hidden_dim: 1280
+project:
+  wandb:
+    project: CVPR2027-EWM
+    run_name: ewm-event-action-large-sp4
+    entity: null
+training:
+  output_path: ${oc.env:EWM_EIGHT_OUTPUT,outputs/ewm_sp4_event_action_large}
